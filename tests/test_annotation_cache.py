@@ -9,6 +9,7 @@ import annotation_cache
 import dataset_generation
 import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
+import merge_llamafactory_datasets as merge_datasets
 
 
 class FakeTeacher(dataset_generation.ChatCompletionClient):
@@ -212,3 +213,64 @@ def test_teacher_resumes_after_interruption_and_updates_only_changed_row(
     assert teacher.calls == 3
     annotations = json.loads((output / "annotations_teacher.json").read_text())
     assert set(annotations) == {rows[0]["conversation_id"]}
+
+
+def test_export_prunes_stale_images_and_keeps_cache(export_case, capsys):
+    _, rows, output, run = export_case
+    second = copy.deepcopy(rows[0])
+    second["conversation_id"] += "_second"
+    teacher = FakeTeacher()
+
+    run([rows[0], second], mode="teacher", client=teacher)
+    exported_images = sorted(p.name for p in (output / "images").glob("*.png"))
+    assert len(exported_images) == 2
+
+    capsys.readouterr()
+    run([rows[0]], mode="teacher", client=teacher)
+    captured = capsys.readouterr().out
+    assert "已清理 1 张过期图片" in captured
+    assert [p.name for p in (output / "images").glob("*.png")] == [
+        f"{rows[0]['conversation_id']}.png"
+    ]
+    assert (output / "teacher_cache.json").is_file()
+    assert (output / "annotations_teacher.json").is_file()
+
+
+def test_merge_exports_prunes_stale_images(tmp_path, capsys):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    private_rows = json.loads(
+        (examples / "private_demo.json").read_text(encoding="utf-8")
+    )
+    group_rows = json.loads(
+        (examples / "group_demo.json").read_text(encoding="utf-8")
+    )
+    images = tmp_path / "raw_images"
+    images.mkdir()
+    for row in [*private_rows, *group_rows]:
+        Image.new("RGB", (8, 8)).save(images / f"{row['conversation_id']}.png")
+
+    private_src = tmp_path / "private.json"
+    group_src = tmp_path / "group.json"
+    private_src.write_text(json.dumps(private_rows), encoding="utf-8")
+    group_src.write_text(json.dumps(group_rows), encoding="utf-8")
+
+    private_out = tmp_path / "private_out"
+    group_out = tmp_path / "group_out"
+    private_export.export_dataset(
+        private_src, images, private_out, eval_ratio=0
+    )
+    group_export.export_dataset(group_src, images, group_out, eval_ratio=0)
+
+    merged_out = tmp_path / "merged"
+    (merged_out / "images").mkdir(parents=True)
+    stale = merged_out / "images" / "obsolete.png"
+    Image.new("RGB", (8, 8)).save(stale)
+
+    capsys.readouterr()
+    merge_datasets.merge_exports(private_out, group_out, merged_out)
+    assert "已清理 1 张过期图片" in capsys.readouterr().out
+    assert not stale.exists()
+    assert {p.name for p in (merged_out / "images").glob("*.png")} == {
+        "private_demo.png",
+        "group_demo.png",
+    }

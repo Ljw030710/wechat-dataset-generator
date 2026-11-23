@@ -22,6 +22,7 @@ import annotation_cache
 import dataset_generation
 from conversation_identity import image_filename
 from conversation_identity import partition_by_eval_split
+from conversation_identity import prune_stale_images
 from conversation_identity import validate_conversation_ids
 
 LABEL_TEMPERATURE = 0.1
@@ -319,11 +320,20 @@ def export_dataset(
 
     image_output = output / "images"
     image_output.mkdir(parents=True, exist_ok=True)
+    expected_images = {
+        image_filename(conversation["conversation_id"])
+        for conversation in conversations
+    }
+    if images.resolve() != image_output.resolve():
+        removed = prune_stale_images(image_output, expected_images)
+        if removed:
+            print(f"已清理 {removed} 张过期图片")
     records: list[tuple[str, dict[str, Any]]] = []
     for conversation in conversations:
         conversation_id = conversation["conversation_id"]
         file_name = image_filename(conversation_id)
-        shutil.copy2(images / file_name, image_output / file_name)
+        if images.resolve() != image_output.resolve():
+            shutil.copy2(images / file_name, image_output / file_name)
         records.append(
             (
                 conversation_id,

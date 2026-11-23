@@ -10,6 +10,7 @@ import pathlib
 import shutil
 from typing import Any
 
+from conversation_identity import prune_stale_images
 from conversation_identity import split_hash
 
 DEFAULT_DATASET_NAME = "wechat_all_green_schedule"
@@ -165,6 +166,15 @@ def merge_exports(
             continue
         shutil.copy2(source_image, destination)
         copied_names.add(image_name)
+
+    source_image_dirs = {
+        (private_dir / "images").resolve(),
+        (group_dir / "images").resolve(),
+    }
+    if image_output.resolve() not in source_image_dirs:
+        removed = prune_stale_images(image_output, copied_names)
+        if removed:
+            print(f"已清理 {removed} 张过期图片")
 
     train_file = f"{dataset_name}_train.json"
     eval_file = f"{dataset_name}_eval.json"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import pathlib
 import re
 from collections.abc import Iterable
 from typing import Any
@@ -100,3 +101,17 @@ def validate_conversation_ids(conversations: Iterable[dict[str, Any]]) -> None:
                 f"{first_id!r} 与第 {index} 条 {identity!r}；ID 不得仅大小写不同"
             )
         seen[key] = (index, identity)
+
+
+def prune_stale_images(
+    image_dir: pathlib.Path, expected_names: set[str]
+) -> int:
+    """Remove PNG files in image_dir not present in expected_names."""
+    if not image_dir.is_dir():
+        return 0
+    removed = 0
+    for path in sorted(image_dir.glob("*.png")):
+        if path.is_file() and path.name not in expected_names:
+            path.unlink()
+            removed += 1
+    return removed
