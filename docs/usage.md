@@ -43,7 +43,7 @@ Createdate/
 | 导出训练数据 | `export_llamafactory_dataset.py`、`export_group_llamafactory_dataset.py` |
 | 合并与整理数据 | `merge_llamafactory_datasets.py`、`organize_all_datasets.py` |
 | 追加会话数据 | `append_conversations.py` |
-| 公共能力 | `dataset_generation.py`、`conversation_identity.py`、`schedule_evidence.py`、`annotation_cache.py`、`chat_render_cli.py`、`wechat_screenshot.py` |
+| 公共能力 | `dataset_generation.py`、`conversation_identity.py`、`date_expressions.py`、`schedule_evidence.py`、`annotation_cache.py`、`chat_render_cli.py`、`wechat_screenshot.py` |
 
 `.venv/` 是本地虚拟环境，`__pycache__/`、`.pytest_cache/`、`.ruff_cache/`
 是工具自动生成的缓存，已在 `.gitignore` 中忽略。
@@ -82,12 +82,14 @@ output/pipeline/private/
     ├── *_train.json
     ├── *_eval.json
     ├── annotations_schedule.json
+    ├── stats.json
     └── dataset_info.json
 ```
 
 - `-o` 是结果目录，默认 `output/pipeline/private` 或 `output/pipeline/group`。
 - `-n` 是该目录的**目标总条数**，默认 5；已有 1 条时指定 `-n 10` 只补齐 9 条。
-- `--source` 接受已有会话 JSON 数组，跳过生成并保存一份会话快照；不能与 `-n` 或 `--direction` 同用。
+- `--mix` 按日程数分配比例（如 `--mix "1:0.55,0:0.20,2:0.20,3:0.05"`），支持无日程负样本（`0`）和 2–3 项多日程；与 `--source` 互斥。不指定时默认全部生成 1 项日程。
+- `--source` 接受已有会话 JSON 数组，跳过生成并保存一份会话快照；不能与 `-n`、`--direction` 或 `--mix` 同用。
 - `--provider`、`--model`、`--base-url` 与单步命令一致；`--direction` 指定生成方向。
 - `--font` 指定中文字体，`--width` 指定截图宽度；绿色气泡固定对应 `participants[0]`，与导出标签保持一致。
 - 默认 `--label-mode schedule` 从源日程本地提取标签；`teacher` 会额外使用所选模型标注。
@@ -248,7 +250,7 @@ uv run python scripts/generate_private_dataset.py --provider cliproxy -n 10 -o d
 
 群聊使用独立公式“群聊关系 + 眼前事项 + 成员状态 + 明确约定 + 自然落点”，四段链依次负责场景蓝图、人物互动节拍、群聊成稿和对照质检。它会额外检查至少三人发言、成员位置与语气不同、避免机械轮流、信息逐步出现，并锁定绿色方明确参与的一项未来约定。
 
-质检后还有本地硬校验。新生成的私聊和群聊都必须有且仅有一个未来约定，`owner` 必须是 `participants[0]`；该发送者的绿色气泡必须直接包含最终动作、`M月D日`/`M月D号` 和无歧义的具体钟点。消息可使用“上午九点半”“晚上七点四十”这类自然中文时间，`schedule.time` 仍规范化为 `HH:MM`。纯聊家常、空 `schedule`、只由白色气泡提供信息或约定早于聊天结束时间的样本会被拒绝并重试。
+质检后还有本地硬校验。生成阶段会在 2024–2028 年间抽样参考日期（并提升 12 月下旬比例以覆盖跨年场景），按 40% 具体月日 / 30% 相对日期（今天/明天/后天/大后天） / 30% 星期（周X/本周X/下周X）分配日期表达风格。日期换算以消息日期 `d` 为基准：`周X` 取严格晚于 `d` 的最近一个周X（当天同星期视为有歧义并拒绝），`下周X` 取下一个自然周（周一开始）的周X，`M月D日` 取不早于 `d` 的最近有效公历日期。`schedule` 允许包含可选 `note` 字段，非空时必须在绿色气泡中出现并通过证据核验；通过 `--mix` 还可按比例生成无日程负样本（反向核验）及 2–3 项日期时间互不相同的多日程样本。
 
 ## 固定 JSON 格式
 
@@ -293,8 +295,8 @@ uv run python scripts/generate_private_dataset.py --provider cliproxy -n 10 -o d
 - 时间固定为 `YYYY-MM-DD HH:MM`，并按时间递增。
 - 私聊恰好 2 位参与者；群聊为 3–5 位参与者。
 - `speaker` 使用参与者括号前的姓名。
-- `schedule` 只记录聊天结束后仍有效的最终安排。新生成的私聊和群聊都固定为 1 项明确约定。
-- 日程字段固定为 `date`、`owner`、`task`、`time`。
+- `schedule` 只记录聊天结束后仍有效的最终安排（0–3 项）。默认生成 1 项明确约定，使用 `--mix` 可混合 0/1/2/3 项。
+- 日程字段顺序为 `date`、`owner`、`task`、`time`，可选末尾追加 `note`（旧数据缺少 `note` 时导出视为空字符串）。
 - 不添加 `chat_type`。程序通过参与者人数判断私聊或群聊，因此仍兼容给定的示例结构。
 
 数据集输出为 JSON 数组；截图脚本也兼容单个会话对象、JSONL 和包含 JSON 文件的目录。
@@ -386,7 +388,7 @@ uv run python scripts/export_llamafactory_dataset.py \
 }
 ```
 
-`schedule` 模式完全在本地运行：只保留 `schedule.owner == participants[0]` 的事项，`note` 为空。
-如需让标注模型阅读绿色气泡文本并补充 note，可使用
+`schedule` 模式完全在本地运行：只保留 `schedule.owner == participants[0]` 的事项，透传源数据中的 `note`（缺失时为 `""`），并在导出的用户提示词开头自动注入 `截图对应的当前日期是 YYYY-MM-DD。`（取该会话最后一条消息的日期）。
+如需让标注模型阅读绿色气泡文本并生成/补充标注，可使用
 `--label-mode teacher`。`llamafactory_data/` 会包含复制后的图片（重跑时自动清理过期 PNG）、按 `conversation_id` 哈希稳定划分的训练/验证 JSON、
-可断点续跑的标注缓存，以及可直接放在 LLaMA-Factory `dataset_dir` 中使用的 `dataset_info.json`。
+可断点续跑的标注缓存、`stats.json`（记录各 `k` 值分布与 `note` 覆盖率），以及可直接放在 LLaMA-Factory `dataset_dir` 中使用的 `dataset_info.json`。

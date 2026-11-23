@@ -29,6 +29,7 @@ def test_schedule_note_propagates_and_legacy_without_note_still_works(
     kind: str, exporter
 ) -> None:
     legacy = _load_demo(kind)
+    legacy["schedule"][0].pop("note", None)
     assert "note" not in legacy["schedule"][0]
     dataset_generation.validate_conversation(legacy, kind)
     assert exporter.label_from_schedule(legacy)["items"][0]["note"] == ""

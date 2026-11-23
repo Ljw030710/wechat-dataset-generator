@@ -52,16 +52,16 @@ This repository includes the tools and two fictional examples; the author's work
   <p>Rendered with Createdate. Both conversations are <strong>fictional and written with AI assistance</strong>.</p>
 </div>
 
-The private chat on the left has this target label. The title means “meet at the bookstore entrance to get the art book back”; labels remain in Chinese:
+The private chat on the left has this target label. The title means “pick up the art book back” with note “bookstore entrance”; labels remain in Chinese:
 
 ```json
 {
   "items": [
     {
-      "title": "在书店门口碰面取回画册",
+      "title": "取回画册",
       "date": "2026-09-21",
       "time": "15:00",
-      "note": ""
+      "note": "书店门口"
     }
   ]
 }
@@ -189,7 +189,7 @@ See the [architecture document (Chinese)](docs/architecture.md) for implementati
 ## Scope and Limitations
 
 - **Extraction target:** The first participant, `participants[0]`, is the default sender of the right-side green bubbles. New samples require this person to explicitly participate in one future agreement, relative to the conversation time.
-- **Task coverage:** The current generator focuses on one explicit schedule item. No-event examples, multiple events, and ambiguous times require additional data construction.
+- **Task coverage:** Single-item generation is the default; pass `--mix "1:0.55,0:0.20,2:0.20,3:0.05"` to mix no-event negative samples (`{"items":[]}`) and 2–3-item schedules. Generation samples multi-year reference dates, supports explicit/relative/weekday dates and `note` fields, injects the screenshot reference date into exported SFT prompts, and writes `stats.json`.
 - **Format versus performance:** Exports use LLaMA-Factory's multimodal ShareGPT format. Training performance and real-world accuracy have not been benchmarked; training must be configured separately in LLaMA-Factory.
 - **Review:** Model-based evidence checks can make mistakes. Existing data reused on resume or through `--source`, and local `schedule` exports, do not automatically undergo a new model audit. Review synthetic conversations and labels, and add negative examples and independent evaluation data as appropriate.
 - **Local data:** `data/`, `output/`, `archive/`, `llamafactory_*/`, and `work/` are ignored by Git and excluded from source releases.

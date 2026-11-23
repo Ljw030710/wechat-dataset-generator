@@ -13,13 +13,17 @@ import dataset_generation
 import schedule_evidence
 
 
-def supported(index, text):
+def supported(index, text, *, include_note=False):
+    fields = (
+        ("task", "date", "time", "note")
+        if include_note
+        else ("task", "date", "time")
+    )
     return {
         "supported": True,
         "issues": [],
         "evidence": {
-            field: [{"message_index": index, "quote": text}]
-            for field in ("task", "date", "time")
+            field: [{"message_index": index, "quote": text}] for field in fields
         },
     }
 
@@ -37,7 +41,9 @@ def test_audit_hides_background_and_keeps_only_dialogue_and_label(example):
     example["participants"][0] += "（隐藏身份设定）"
     example["topic"] = "隐藏的任务用途"
     client = Mock()
-    client.complete.return_value = supported(6, example["messages"][5]["text"])
+    client.complete.return_value = supported(
+        6, example["messages"][5]["text"], include_note=True
+    )
     schedule_evidence.validate_schedule_evidence(client, example)
     payload = client.complete.call_args.args[1]
     assert "隐藏" not in payload

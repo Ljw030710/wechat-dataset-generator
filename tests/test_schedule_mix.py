@@ -217,10 +217,8 @@ def test_schedule_evidence_reverse_and_multi_item_audit() -> None:
         "items_evidence": [
             {
                 "index": 1,
-                "task": [
-                    {"message_index": 6, "quote": "在书店门口碰面，我取回画册"}
-                ],
-                "date": [{"message_index": 6, "quote": "9月21日"}],
+                "task": [{"message_index": 6, "quote": "我取回画册"}],
+                "date": [{"message_index": 6, "quote": "明天"}],
                 "time": [{"message_index": 6, "quote": "下午三点"}],
             },
             {

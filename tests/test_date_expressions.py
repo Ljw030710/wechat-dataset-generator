@@ -203,6 +203,7 @@ def test_evidence_audit_includes_message_date_without_clock_time() -> None:
             ],
             "date": [{"message_index": 6, "quote": "明天"}],
             "time": [{"message_index": 6, "quote": "下午三点"}],
+            "note": [{"message_index": 6, "quote": "书店门口"}],
         },
     }
     schedule_evidence.validate_schedule_evidence(client, row)
