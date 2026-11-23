@@ -155,28 +155,30 @@ def label_with_teacher(
     client: dataset_generation.ChatCompletionClient,
     conversation: dict[str, Any],
     *,
-    attempts: int = 5,
+    attempts: int = 3,
 ) -> dict[str, Any]:
-    """Ask the teacher for a validated group label with bounded retries."""
+    """Ask the teacher for a validated group label, retrying schema errors only."""
+    if attempts < 1:
+        raise ValueError("attempts 必须至少为 1")
     user_prompt = annotation_prompt(conversation)
-    last_error: Exception | None = None
+    last_error: ValueError | None = None
     for attempt in range(1, attempts + 1):
+        label = client.complete(
+            LABEL_SYSTEM_PROMPT,
+            user_prompt,
+            temperature=LABEL_TEMPERATURE,
+        )
         try:
-            label = client.complete(
-                LABEL_SYSTEM_PROMPT,
-                user_prompt,
-                temperature=LABEL_TEMPERATURE,
-            )
             return validate_target(label)
-        except (RuntimeError, ValueError) as error:
+        except ValueError as error:
             last_error = error
             print(
-                f"  标签第 {attempt}/{attempts} 次失败：{error}",
+                f"  标签第 {attempt}/{attempts} 次校验失败：{error}",
                 file=sys.stderr,
             )
             if attempt < attempts:
                 time.sleep(0.5)
-    raise RuntimeError(f"标签连续 {attempts} 次失败：{last_error}")
+    raise RuntimeError(f"标签连续 {attempts} 次校验失败：{last_error}")
 
 
 def atomic_json_write(path: pathlib.Path, value: Any) -> None:

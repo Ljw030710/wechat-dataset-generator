@@ -12,10 +12,13 @@ import argparse
 import calendar
 import datetime
 import difflib
+import email.utils
 import http.client
 import json
+import math
 import os
 import pathlib
+import random
 import re
 import ssl
 import sys
@@ -413,6 +416,46 @@ def load_cliproxy_api_key() -> str:
     )
 
 
+MAX_RETRY_AFTER_SECONDS = 60.0
+MAX_BACKOFF_SECONDS = 30.0
+
+
+def parse_retry_after(headers: Any) -> float | None:
+    """Parse an HTTP Retry-After header into bounded delay seconds."""
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw or not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+        seconds = (
+            retry_at - datetime.datetime.now(datetime.timezone.utc)
+        ).total_seconds()
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(MAX_RETRY_AFTER_SECONDS, seconds)
+
+
+def retry_delay(attempt: int, *, retry_after: float | None = None) -> float:
+    """Compute retry wait time in seconds, honoring Retry-After when given."""
+    if retry_after is not None:
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, retry_after))
+    return min(MAX_BACKOFF_SECONDS, float(2**attempt)) + random.uniform(
+        0.0, 1.0
+    )
+
+
 class ChatCompletionClient:
     """A JSON chat-completion client with bounded retries.
 
@@ -492,6 +535,7 @@ class ChatCompletionClient:
         }
         last_error: RuntimeError | None = None
         for attempt in range(1, self.request_attempts + 1):
+            retry_after: float | None = None
             request = urllib.request.Request(
                 self.api_url,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -516,6 +560,8 @@ class ChatCompletionClient:
                 )
                 if error.code not in (408, 409, 429) and error.code < 500:
                     raise last_error from error
+                if error.code in (429, 503):
+                    retry_after = parse_retry_after(error.headers)
             except (
                 urllib.error.URLError,
                 TimeoutError,
@@ -542,7 +588,7 @@ class ChatCompletionClient:
                     f"  API 请求第 {attempt} 次失败，正在重试：{last_error}",
                     file=sys.stderr,
                 )
-                time.sleep(0.5 * attempt)
+                time.sleep(retry_delay(attempt, retry_after=retry_after))
 
         raise last_error or RuntimeError(f"{self.provider_name} API 请求失败")
 
