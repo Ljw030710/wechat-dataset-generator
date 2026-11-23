@@ -60,6 +60,7 @@ PRIVATE_TOP_LEVEL_KEYS = (
 GROUP_TOP_LEVEL_KEYS = PRIVATE_TOP_LEVEL_KEYS + ("group_name",)
 MESSAGE_KEYS = ("speaker", "text", "time")
 SCHEDULE_KEYS = ("date", "owner", "task", "time")
+SCHEDULE_KEYS_WITH_NOTE = ("date", "owner", "task", "time", "note")
 ChatType = Literal["private", "group"]
 MAX_GENERATION_ATTEMPTS = 20
 DOMAIN_RECENCY_WINDOW = 2
@@ -347,12 +348,17 @@ def validate_conversation(value: Any, chat_type: ChatType) -> dict[str, Any]:
     if not isinstance(schedule, list) or len(schedule) > 3:
         raise ValueError("schedule 必须是数组，最多 3 项")
     for index, item in enumerate(schedule):
-        if not isinstance(item, dict) or tuple(item.keys()) != SCHEDULE_KEYS:
+        if not isinstance(item, dict) or tuple(item.keys()) not in (
+            SCHEDULE_KEYS,
+            SCHEDULE_KEYS_WITH_NOTE,
+        ):
             raise ValueError(
-                f"schedule[{index}] 字段及顺序必须为 {SCHEDULE_KEYS}"
+                f"schedule[{index}] 字段及顺序必须为 {SCHEDULE_KEYS} 或 {SCHEDULE_KEYS_WITH_NOTE}"
             )
         if not all(_nonempty_string(item[key]) for key in SCHEDULE_KEYS):
             raise ValueError(f"schedule[{index}] 的字段不能为空")
+        if "note" in item and not isinstance(item["note"], str):
+            raise ValueError(f"schedule[{index}].note 必须是字符串")
         if item["owner"] not in participant_names:
             raise ValueError(f"schedule[{index}].owner 不在 participants 中")
         try:
@@ -762,7 +768,7 @@ def schema_instruction(chat_type: ChatType) -> str:
 messages 每项字段和顺序固定为 speaker, text, time；共 10–12 条；每条不超过28个汉字；尽量控制在8–22字；time 格式 YYYY-MM-DD HH:MM。
 participants 为{count}，格式为“姓名（简短角色特点）”。姓名必须是正式中文姓名，只能由 2–3 个汉字组成；禁止昵称、称谓、英文名、拼音、数字或“用户A”之类代号。
 messages.speaker 必须逐字使用 participants 括号前的正式姓名，不能使用昵称或称谓。
-schedule 每项字段和顺序固定为 date, owner, task, time；只保留最终仍有效的安排，0–3项；owner 也必须逐字使用 participants 中的正式姓名。
+schedule 每项字段和顺序固定为 date, owner, task, time, note；只保留最终仍有效的安排，0–3项；owner 也必须逐字使用 participants 中的正式姓名；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写空字符串 ""。
 不得增加 chat_type、title、summary 等任何字段。{group_name_rule}
 {SCHEDULE_GROUNDING_RULES}"""
 
@@ -1183,6 +1189,29 @@ def green_text_has_explicit_time(text: str, time_value: str) -> bool:
     return any(token in compact for token in direct_tokens)
 
 
+def _has_green_text_overlap(
+    phrase: str,
+    compact_green_text: str,
+    *,
+    stop_bigrams: set[str] | None = None,
+) -> bool:
+    """Check whether cleaned bigrams (or a single char) appear in green text."""
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", "", phrase)
+    if not cleaned:
+        return False
+    if len(cleaned) == 1:
+        return cleaned in compact_green_text
+    ignored = stop_bigrams or set()
+    bigrams = {
+        cleaned[index : index + 2]
+        for index in range(len(cleaned) - 1)
+        if cleaned[index : index + 2] not in ignored
+    }
+    return bool(bigrams) and any(
+        fragment in compact_green_text for fragment in bigrams
+    )
+
+
 def validate_private_training_schedule(value: dict[str, Any]) -> None:
     """Require one future agreement stated explicitly in green bubbles."""
     participants = value.get("participants")
@@ -1242,20 +1271,21 @@ def validate_private_training_schedule(value: dict[str, Any]) -> None:
             "绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
         )
 
-    task_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", item.get("task", ""))
-    task_bigrams = {
-        task_text[index : index + 2]
-        for index in range(max(0, len(task_text) - 1))
-        if task_text[index : index + 2]
-        not in {"安排", "事情", "任务", "处理", "确认"}
-    }
     compact_green_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", green_text)
-    if not task_bigrams or not any(
-        fragment in compact_green_text for fragment in task_bigrams
+    if not _has_green_text_overlap(
+        item.get("task", ""),
+        compact_green_text,
+        stop_bigrams={"安排", "事情", "任务", "处理", "确认"},
     ):
         raise ValueError(
             "绿色气泡必须直接说明 schedule.task 的具体动作，不能只回复‘好’或‘到时见’"
         )
+    note_text = item.get("note", "")
+    if isinstance(note_text, str) and note_text.strip():
+        if not _has_green_text_overlap(note_text, compact_green_text):
+            raise ValueError(
+                "schedule.note 非空时必须在绿色气泡中直接提到，不得写入未表达的补充信息"
+            )
 
 
 def validate_group_training_schedule(value: dict[str, Any]) -> None:
@@ -1315,18 +1345,19 @@ def validate_group_training_schedule(value: dict[str, Any]) -> None:
             "群聊绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
         )
 
-    task_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", item.get("task", ""))
-    task_bigrams = {
-        task_text[index : index + 2]
-        for index in range(max(0, len(task_text) - 1))
-        if task_text[index : index + 2]
-        not in {"安排", "事情", "任务", "处理", "确认"}
-    }
     compact_green_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", green_text)
-    if not task_bigrams or not any(
-        fragment in compact_green_text for fragment in task_bigrams
+    if not _has_green_text_overlap(
+        item.get("task", ""),
+        compact_green_text,
+        stop_bigrams={"安排", "事情", "任务", "处理", "确认"},
     ):
         raise ValueError("群聊绿色气泡必须直接说明 schedule.task 的具体动作")
+    note_text = item.get("note", "")
+    if isinstance(note_text, str) and note_text.strip():
+        if not _has_green_text_overlap(note_text, compact_green_text):
+            raise ValueError(
+                "群聊 schedule.note 非空时必须在绿色气泡中直接提到，不得写入未表达的补充信息"
+            )
 
 
 def validate_calendar_mentions(value: dict[str, Any]) -> None:

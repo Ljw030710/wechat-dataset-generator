@@ -102,7 +102,7 @@ def label_from_schedule(conversation: dict[str, Any]) -> dict[str, Any]:
                     "title": item["task"],
                     "date": item["date"],
                     "time": item["time"],
-                    "note": "",
+                    "note": item.get("note", ""),
                 }
                 for item in conversation["schedule"]
                 if item["owner"] == green_name
