@@ -210,3 +210,15 @@ def test_evidence_audit_includes_message_date_without_clock_time() -> None:
     sent = json.loads(client.complete.call_args.args[1])
     assert sent["messages"][5]["date"] == "2026-09-20"
     assert "time" not in sent["messages"][5]
+
+
+def test_green_text_accepts_liang_dian_chinese_clock() -> None:
+    assert dataset_generation.green_text_has_explicit_time(
+        "明天下午两点我去修车行", "14:00"
+    )
+    assert dataset_generation.green_text_has_explicit_time(
+        "明天下午两点半见", "14:30"
+    )
+    assert dataset_generation.green_text_has_explicit_time(
+        "凌晨两点落地", "02:00"
+    )

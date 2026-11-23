@@ -1256,6 +1256,8 @@ def green_text_has_explicit_time(text: str, time_value: str) -> bool:
 
     def clock_tokens(clock_hour: int, *, include_bare: bool) -> set[str]:
         hour_forms = {str(clock_hour), _chinese_clock_number(clock_hour)}
+        if clock_hour == 2:
+            hour_forms.add("两")
         if minute == 0:
             suffixes = {"点", "点整"}
         elif minute == 15:
