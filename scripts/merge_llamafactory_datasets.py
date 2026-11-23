@@ -7,9 +7,10 @@ import argparse
 import json
 import os
 import pathlib
-import random
 import shutil
 from typing import Any
+
+from conversation_identity import split_hash
 
 DEFAULT_DATASET_NAME = "wechat_all_green_schedule"
 
@@ -136,8 +137,14 @@ def merge_exports(
             raise ValueError(f"标注 ID 重复：{sorted(duplicate_ids)[:3]}")
         annotations.update(source_annotations)
 
-    random.Random(seed).shuffle(train_with_sources)
-    random.Random(seed + 1).shuffle(eval_with_sources)
+    def order_key(
+        item: tuple[pathlib.Path, dict[str, Any]],
+    ) -> tuple[float, str]:
+        stem = pathlib.Path(item[1]["images"][0]).stem
+        return split_hash(stem, seed), stem
+
+    train_with_sources.sort(key=order_key)
+    eval_with_sources.sort(key=order_key)
     all_rows = train_with_sources + eval_with_sources
     image_output = output_dir / "images"
     image_output.mkdir(parents=True, exist_ok=True)

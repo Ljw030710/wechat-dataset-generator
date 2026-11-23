@@ -1,10 +1,61 @@
-"""Shared, portable conversation IDs and screenshot filenames."""
+"""Shared, portable conversation IDs, screenshot names, and stable splits."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable
 from typing import Any
+from typing import TypeVar
+
+T = TypeVar("T")
+
+
+def split_hash(conversation_id: str, seed: int = 42) -> float:
+    """Return a deterministic score in [0, 1) from conversation ID and seed."""
+    digest = hashlib.sha256(
+        f"{seed}:{conversation_id}".encode("utf-8")
+    ).hexdigest()
+    return int(digest[:8], 16) / 2**32
+
+
+def in_eval_split(
+    conversation_id: str, eval_ratio: float, seed: int = 42
+) -> bool:
+    """Decide evaluation membership independently of dataset size."""
+    if not 0 <= eval_ratio < 1:
+        raise ValueError("eval_ratio 必须在 [0, 1) 范围内")
+    if eval_ratio == 0:
+        return False
+    return split_hash(conversation_id, seed) < eval_ratio
+
+
+def partition_by_eval_split(
+    items: Iterable[tuple[str, T]],
+    eval_ratio: float,
+    *,
+    seed: int = 42,
+) -> tuple[list[T], list[T]]:
+    """Partition keyed items into stable train and evaluation lists.
+
+    Ordering within each split depends only on each item's ID and seed, so
+    growing a dataset never moves existing items between splits. When
+    ``eval_ratio > 0`` and no item hashes below the threshold, the item with
+    the smallest hash score is placed in evaluation to keep a non-empty split.
+    """
+    if not 0 <= eval_ratio < 1:
+        raise ValueError("eval_ratio 必须在 [0, 1) 范围内")
+    scored = sorted(
+        (split_hash(item_id, seed), item_id, item) for item_id, item in items
+    )
+    eval_entries = [entry for entry in scored if entry[0] < eval_ratio]
+    train_entries = [entry for entry in scored if entry[0] >= eval_ratio]
+    if eval_ratio > 0 and not eval_entries and train_entries:
+        eval_entries.append(train_entries.pop(0))
+    return (
+        [entry[2] for entry in train_entries],
+        [entry[2] for entry in eval_entries],
+    )
 
 
 def image_filename(conversation_id: Any) -> str:

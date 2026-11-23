@@ -13,7 +13,6 @@ import argparse
 import json
 import os
 import pathlib
-import random
 import shutil
 from collections.abc import Iterable
 from typing import Any
@@ -23,6 +22,7 @@ import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
 import merge_llamafactory_datasets as merge_datasets
 import wechat_screenshot
+from conversation_identity import partition_by_eval_split
 
 DATASET_NAME = "wechat_schedule_combined"
 
@@ -300,12 +300,11 @@ def build_dataset(
         annotations[identity] = label
 
     identities = sorted(records_by_id)
-    random.Random(seed).shuffle(identities)
-    eval_count = round(len(identities) * eval_ratio)
-    if eval_ratio > 0 and identities:
-        eval_count = max(1, eval_count)
-    eval_ids = identities[:eval_count]
-    train_ids = identities[eval_count:]
+    train_ids, eval_ids = partition_by_eval_split(
+        [(identity, identity) for identity in identities],
+        eval_ratio,
+        seed=seed,
+    )
 
     train_file = f"{DATASET_NAME}_train.json"
     eval_file = f"{DATASET_NAME}_eval.json"

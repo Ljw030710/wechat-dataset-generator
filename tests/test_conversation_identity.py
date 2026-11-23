@@ -9,8 +9,12 @@ from PIL import Image
 import dataset_generation
 import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
+import organize_all_datasets
 import wechat_screenshot
 from conversation_identity import image_filename
+from conversation_identity import in_eval_split
+from conversation_identity import partition_by_eval_split
+from conversation_identity import split_hash
 from conversation_identity import validate_conversation_ids
 
 
@@ -141,10 +145,11 @@ def test_render_and_export_keep_distinct_images_and_labels(
     )
     assert {p.name for p in paths} == {"sample_1.png", "sample-2.png"}
     output = tmp_path / "export"
-    assert exporter.export_dataset(source, images, output, eval_ratio=0.5) == (
-        1,
-        1,
+    train_count, eval_count = exporter.export_dataset(
+        source, images, output, eval_ratio=0.5
     )
+    assert train_count + eval_count == 2
+    assert eval_count >= 1
     records = [
         record
         for p in output.glob("*_*.json")
@@ -199,3 +204,108 @@ def test_generation_does_not_save_duplicate_candidate(
     validate_conversation_ids(saved)
     assert len(saved) == 1
     assert generator.call_count == 2
+
+
+def test_split_stable_when_growing():
+    initial_ids = [f"conv_{index:04d}" for index in range(100)]
+    grown_ids = [f"conv_{index:04d}" for index in range(150)]
+    train_100, eval_100 = partition_by_eval_split(
+        [(item, item) for item in initial_ids], eval_ratio=0.1, seed=42
+    )
+    train_150, eval_150 = partition_by_eval_split(
+        [(item, item) for item in grown_ids], eval_ratio=0.1, seed=42
+    )
+    assert eval_100
+    assert set(eval_100).issubset(set(eval_150))
+    assert set(train_100).issubset(set(train_150))
+    assert set(eval_100) == {
+        item for item in initial_ids if in_eval_split(item, 0.1, seed=42)
+    }
+
+
+def test_partition_fallback_picks_smallest_hash_when_eval_empty():
+    ids = ["sample_a", "sample_b", "sample_c"]
+    smallest = min(ids, key=lambda item: split_hash(item, seed=42))
+    tiny_ratio = split_hash(smallest, seed=42) / 2
+    assert tiny_ratio > 0
+    train_ids, eval_ids = partition_by_eval_split(
+        [(item, item) for item in ids], eval_ratio=tiny_ratio, seed=42
+    )
+    assert eval_ids == [smallest]
+    assert set(train_ids) == set(ids) - {smallest}
+
+
+def test_partition_handles_zero_ratio_and_empty_input():
+    ids = ["a", "b", "c"]
+    train_ids, eval_ids = partition_by_eval_split(
+        [(item, item) for item in ids], eval_ratio=0, seed=42
+    )
+    assert eval_ids == []
+    assert set(train_ids) == set(ids)
+    assert partition_by_eval_split([], eval_ratio=0.1, seed=42) == ([], [])
+    assert not in_eval_split("a", 0, seed=42)
+
+
+@pytest.mark.parametrize("ratio", [-0.1, 1.0, 1.5])
+def test_split_rejects_invalid_ratio(ratio):
+    with pytest.raises(ValueError, match="eval_ratio"):
+        in_eval_split("sample_1", ratio)
+    with pytest.raises(ValueError, match="eval_ratio"):
+        partition_by_eval_split([("sample_1", "sample_1")], ratio)
+
+
+def test_export_and_organize_keep_eval_membership_when_growing(case, tmp_path):
+    row, exporter = case
+    is_group = "group_name" in row
+    images = tmp_path / "images"
+    images.mkdir()
+    all_rows = []
+    for index in range(30):
+        item = copy.deepcopy(row)
+        item["conversation_id"] = f"grow_{index:03d}"
+        all_rows.append(item)
+        Image.new("RGB", (8, 8)).save(images / f"{item['conversation_id']}.png")
+
+    source_20 = tmp_path / "source_20.json"
+    source_30 = tmp_path / "source_30.json"
+    source_20.write_text(json.dumps(all_rows[:20]))
+    source_30.write_text(json.dumps(all_rows))
+
+    out_20 = tmp_path / "out_20"
+    out_30 = tmp_path / "out_30"
+    exporter.export_dataset(source_20, images, out_20, eval_ratio=0.2, seed=42)
+    exporter.export_dataset(source_30, images, out_30, eval_ratio=0.2, seed=42)
+
+    eval_20 = {
+        Path(record["images"][0]).stem
+        for record in json.loads(next(out_20.glob("*_eval.json")).read_text())
+    }
+    eval_30 = {
+        Path(record["images"][0]).stem
+        for record in json.loads(next(out_30.glob("*_eval.json")).read_text())
+    }
+    assert eval_20
+    assert eval_20.issubset(eval_30)
+
+    org_20 = tmp_path / "org_20"
+    org_30 = tmp_path / "org_30"
+    private_20, group_20 = (
+        ([], all_rows[:20]) if is_group else (all_rows[:20], [])
+    )
+    private_30, group_30 = ([], all_rows) if is_group else (all_rows, [])
+    organize_all_datasets.build_dataset(
+        private_20, group_20, {}, {}, org_20, seed=42, eval_ratio=0.2
+    )
+    organize_all_datasets.build_dataset(
+        private_30, group_30, {}, {}, org_30, seed=42, eval_ratio=0.2
+    )
+    org_eval_20 = {
+        Path(record["images"][0]).stem
+        for record in json.loads(next(org_20.glob("*_eval.json")).read_text())
+    }
+    org_eval_30 = {
+        Path(record["images"][0]).stem
+        for record in json.loads(next(org_30.glob("*_eval.json")).read_text())
+    }
+    assert org_eval_20 == eval_20
+    assert org_eval_30 == eval_30

@@ -12,7 +12,6 @@ import datetime
 import json
 import os
 import pathlib
-import random
 import re
 import shutil
 import sys
@@ -22,6 +21,7 @@ from typing import Any
 import annotation_cache
 import dataset_generation
 from conversation_identity import image_filename
+from conversation_identity import partition_by_eval_split
 from conversation_identity import validate_conversation_ids
 
 LABEL_TEMPERATURE = 0.1
@@ -331,12 +331,9 @@ def export_dataset(
             )
         )
 
-    random.Random(seed).shuffle(records)
-    eval_count = round(len(records) * eval_ratio)
-    if eval_ratio > 0 and records:
-        eval_count = max(1, eval_count)
-    eval_records = [record for _, record in records[:eval_count]]
-    train_records = [record for _, record in records[eval_count:]]
+    train_records, eval_records = partition_by_eval_split(
+        records, eval_ratio, seed=seed
+    )
     train_file = f"{dataset_name}_train.json"
     eval_file = f"{dataset_name}_eval.json"
     atomic_json_write(output / train_file, train_records)
