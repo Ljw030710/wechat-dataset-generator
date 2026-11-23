@@ -44,10 +44,14 @@ def generate_private_one(
     client: dataset_generation.ChatCompletionClient,
     direction: str,
     sequence: int,
+    *,
+    reference_date: datetime.date | None = None,
 ) -> dict:
     """Four-link private chain: brief -> beat plan -> draft -> review."""
     message_count = 10 + (sequence - 1) % 3
-    generation_date = datetime.datetime.now().date().isoformat()
+    generation_date = (
+        reference_date or dataset_generation.sample_reference_date()
+    ).isoformat()
     brief = client.complete(
         "你是微信私聊场景策划。你只设计故事蓝图，不写对话，只输出合法 JSON。",
         f"""本次开放创作要求：{direction}
@@ -82,7 +86,7 @@ def generate_private_one(
 8. participants[0] 是截图右侧绿色气泡发送者，也是约定的 owner。confirmed_schedule 字段固定为
    owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，
    time 为 HH:MM；note 只放地点、携带物或条件，没有则写空字符串。今天是 {generation_date}，
-   约定必须晚于聊天发生时间。
+   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。
 9. 日期、星期和 confirmed_schedule 必须符合真实公历；不确定星期时只写日期，不要猜“周几”。
 
 输出字段固定为 participants, relationship, purpose, event, emotional_arc, detail_clues, everyday_detail,
@@ -150,6 +154,7 @@ beats 每项字段固定为 speaker, purpose, key_detail, emotion, message_form�
         f"""五要素蓝图：{dataset_generation.compact_json(brief)}
 人物与消息节拍：{dataset_generation.compact_json(locked_plan)}
 最终明确约定：{dataset_generation.compact_json(confirmed_schedule)}
+聊天发生日期：{generation_date}（messages.time 必须落在该日期，与确认约定的年份保持公历一致）
 强制身份约束：{roster_instruction}
 
 严格沿用人物、事件、情绪路径和细节，把每个 beat 写成一条消息。

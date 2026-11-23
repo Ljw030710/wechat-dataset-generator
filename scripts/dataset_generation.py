@@ -418,6 +418,38 @@ def load_cliproxy_api_key() -> str:
 
 MAX_RETRY_AFTER_SECONDS = 60.0
 MAX_BACKOFF_SECONDS = 30.0
+DEFAULT_REFERENCE_START = datetime.date(2024, 1, 1)
+DEFAULT_REFERENCE_END = datetime.date(2028, 12, 31)
+YEAR_END_SAMPLE_RATIO = 0.05
+
+
+def sample_reference_date(
+    rng: random.Random | None = None,
+    *,
+    start: datetime.date = DEFAULT_REFERENCE_START,
+    end: datetime.date = DEFAULT_REFERENCE_END,
+    year_end_ratio: float = YEAR_END_SAMPLE_RATIO,
+) -> datetime.date:
+    """Sample a reference date spanning multiple years, boosting late December.
+
+    Boosting December 24–31 ensures enough cross-year schedules (for example,
+    late-December chats scheduling early-January events in the next year).
+    """
+    if start > end:
+        raise ValueError("start 不能晚于 end")
+    if not 0 <= year_end_ratio <= 1:
+        raise ValueError("year_end_ratio 必须在 [0, 1] 范围内")
+    generator = rng or random.Random()
+    year_end_dates = [
+        datetime.date(year, 12, day)
+        for year in range(start.year, end.year + 1)
+        for day in range(24, 32)
+        if start <= datetime.date(year, 12, day) <= end
+    ]
+    if year_end_dates and generator.random() < year_end_ratio:
+        return generator.choice(year_end_dates)
+    span_days = (end - start).days
+    return start + datetime.timedelta(days=generator.randrange(span_days + 1))
 
 
 def parse_retry_after(headers: Any) -> float | None:

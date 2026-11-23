@@ -189,11 +189,34 @@ def load_private_conversations(path: pathlib.Path) -> list[dict[str, Any]]:
     ]
 
 
-def build_sft_record(image_path: str, label: dict[str, Any]) -> dict[str, Any]:
+def conversation_reference_date(conversation: dict[str, Any]) -> str:
+    """Return the YYYY-MM-DD date of the latest message in conversation."""
+    latest = max(
+        datetime.datetime.strptime(message["time"], "%Y-%m-%d %H:%M")
+        for message in conversation["messages"]
+    )
+    return latest.date().isoformat()
+
+
+def render_user_prompt(reference_date: str | None = None) -> str:
+    """Return the user prompt, optionally prefixed with the screenshot date."""
+    if reference_date is None:
+        return DEFAULT_USER_PROMPT
+    datetime.datetime.strptime(reference_date, "%Y-%m-%d")
+    body = DEFAULT_USER_PROMPT.removeprefix("<image>")
+    return f"<image>截图对应的当前日期是 {reference_date}。\n{body}"
+
+
+def build_sft_record(
+    image_path: str,
+    label: dict[str, Any],
+    *,
+    reference_date: str | None = None,
+) -> dict[str, Any]:
     """Pair a screenshot reference with its prompt and JSON answer."""
     return {
         "messages": [
-            {"role": "user", "content": DEFAULT_USER_PROMPT},
+            {"role": "user", "content": render_user_prompt(reference_date)},
             {
                 "role": "assistant",
                 "content": json.dumps(label, ensure_ascii=False, indent=2),
@@ -322,7 +345,9 @@ def export_dataset(
             (
                 conversation_id,
                 build_sft_record(
-                    f"images/{file_name}", annotations[conversation_id]
+                    f"images/{file_name}",
+                    annotations[conversation_id],
+                    reference_date=conversation_reference_date(conversation),
                 ),
             )
         )

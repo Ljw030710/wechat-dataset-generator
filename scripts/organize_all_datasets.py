@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 from collections.abc import Iterable
 from typing import Any
@@ -279,7 +280,9 @@ def build_dataset(
         private_export.validate_target(label)
         annotations[identity] = label
         records_by_id[identity] = private_export.build_sft_record(
-            f"images/{identity}.png", label
+            f"images/{identity}.png",
+            label,
+            reference_date=private_export.conversation_reference_date(row),
         )
     for row in group_rows:
         identity = row["conversation_id"]
@@ -289,7 +292,9 @@ def build_dataset(
         group_export.validate_target(label)
         annotations[identity] = label
         records_by_id[identity] = group_export.build_sft_record(
-            f"images/{identity}.png", label
+            f"images/{identity}.png",
+            label,
+            reference_date=group_export.conversation_reference_date(row),
         )
 
     raw_ids = set(records_by_id)
@@ -331,6 +336,30 @@ def build_dataset(
     return len(train_ids), len(eval_ids), len(annotations)
 
 
+def _is_valid_user_prompt(content: Any) -> bool:
+    """Accept legacy prompts and prompts prefixed with a YYYY-MM-DD date."""
+    if not isinstance(content, str):
+        return False
+    if content in (
+        private_export.DEFAULT_USER_PROMPT,
+        group_export.DEFAULT_USER_PROMPT,
+    ):
+        return True
+    match = re.match(
+        r"^<image>截图对应的当前日期是 (\d{4}-\d{2}-\d{2})。\n", content
+    )
+    if not match:
+        return False
+    ref_date = match.group(1)
+    try:
+        return content in (
+            private_export.render_user_prompt(ref_date),
+            group_export.render_user_prompt(ref_date),
+        )
+    except ValueError:
+        return False
+
+
 def validate_output(output_dir: pathlib.Path, expected: int) -> None:
     """Verify record schemas, labels, image references, and expected counts."""
     registry = load_json(output_dir / "dataset_info.json")
@@ -350,11 +379,7 @@ def validate_output(output_dir: pathlib.Path, expected: int) -> None:
             or len(messages) != 2
             or messages[0].get("role") != "user"
             or messages[1].get("role") != "assistant"
-            or messages[0].get("content")
-            not in (
-                private_export.DEFAULT_USER_PROMPT,
-                group_export.DEFAULT_USER_PROMPT,
-            )
+            or not _is_valid_user_prompt(messages[0].get("content"))
         ):
             raise ValueError(f"SFT 消息格式错误：{identity}")
         label = json.loads(messages[1]["content"])
