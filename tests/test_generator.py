@@ -202,6 +202,7 @@ def test_private_training_schedule_is_visible_in_green_bubbles() -> None:
     unit = extraction_ready_private_unit()
     dataset_generation.validate_private_training_schedule(unit)
 
+    unit["messages"][2]["text"] = "下午可以。"
     unit["messages"][8]["text"] = "好，那就按刚才说的"
     with pytest.raises(ValueError, match="M月D日"):
         dataset_generation.validate_private_training_schedule(unit)
@@ -235,6 +236,7 @@ def test_group_training_schedule_is_visible_in_green_bubbles() -> None:
     unit = extraction_ready_group_unit()
     dataset_generation.validate_group_training_schedule(unit)
 
+    unit["messages"][9]["text"] = "收到，到时联系。"
     unit["messages"][6]["text"] = "好，我也参加"
     with pytest.raises(ValueError, match="M月D日"):
         dataset_generation.validate_group_training_schedule(unit)

@@ -4,6 +4,7 @@
 import datetime
 
 import dataset_generation
+import date_expressions
 
 PRIVATE_SCENE_FORMULA = "人物关系 + 当下缘由 + 双方状态 + 明确约定 + 自然落点"
 CONFIRMED_SCHEDULE_KEYS = ("owner", "task", "date", "time", "note")
@@ -46,12 +47,17 @@ def generate_private_one(
     sequence: int,
     *,
     reference_date: datetime.date | None = None,
+    date_style: date_expressions.DateStyle | None = None,
 ) -> dict:
     """Four-link private chain: brief -> beat plan -> draft -> review."""
     message_count = 10 + (sequence - 1) % 3
     generation_date = (
         reference_date or dataset_generation.sample_reference_date()
     ).isoformat()
+    chosen_date_style = date_style or date_expressions.choose_date_style(
+        sequence
+    )
+    date_style_hint = date_expressions.date_style_instruction(chosen_date_style)
     brief = client.complete(
         "你是微信私聊场景策划。你只设计故事蓝图，不写对话，只输出合法 JSON。",
         f"""本次开放创作要求：{direction}
@@ -88,6 +94,7 @@ def generate_private_one(
    time 为 HH:MM；note 只放地点、携带物或条件，没有则写空字符串。今天是 {generation_date}，
    聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。
 9. 日期、星期和 confirmed_schedule 必须符合真实公历；不确定星期时只写日期，不要猜“周几”。
+10. {date_style_hint}
 
 输出字段固定为 participants, relationship, purpose, event, emotional_arc, detail_clues, everyday_detail,
 confirmed_schedule, safety_note。""",
@@ -122,7 +129,8 @@ confirmed_schedule, safety_note。""",
 不是每条消息都要增加新事实，不要让双方像客服一样逐项确认。minor_turn 可以很轻，也可以写
 “无明显波折”；ending_state 只记录结束时事实，最后一条不必完整复述结论。
 必须为 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担 confirmed_schedule.task，
-并由其绿色气泡明确说出 confirmed_schedule.date 对应的“M月D日”和自然但无歧义的钟点。
+并由其绿色气泡按以下要求明确说出 confirmed_schedule.date 对应的日期和自然但无歧义的钟点：
+{date_style_hint}
 消息里优先规划“晚上七点半”“下午3点”这类口语；不要把“M月D日HH:MM”拼成日历字段。
 日期、时间和任务可自然分布在相邻两条绿色消息中，但不能只由 participants[1] 的白色消息提供，
 也不能只写“还是那个时间”“到时见”等需要猜测的表达。任务用当事人会说的短动作，不照抄
@@ -178,7 +186,7 @@ participants 使用 2–3 个汉字的正式中文姓名；所有 speaker 和 sc
 不能改用昵称、称谓、简称或代号。
 	媒介提示只能作为 text 的简短前缀。本条 schedule 必须恰好 1 项，沿用 confirmed_schedule 的
 date, owner, task, time, note，不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。
-	participants[0] 的绿色气泡必须亲自确认该任务，并清楚出现“M月D日”和自然但无歧义的钟点；可以拆成
+	participants[0] 的绿色气泡必须亲自确认该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；可以拆成
 相邻两条绿色消息以保持自然，但不能依赖白色气泡单独提供日期、时间或事项。note 非空时必须在
 绿色气泡中自然说出。旧方案被替代后，绿色方必须重新说清最终日期和时间，避免歧义。
 	message_form 为 plain_text 时只输出对话正文，严禁添加“[文字]”或“[文本]”；只有规划中唯一的
@@ -212,7 +220,7 @@ speaker 和 schedule.owner 与 participants 姓名逐字一致。严格修正人
 不得增加、删除或合并消息，messages 必须保持恰好 {message_count} 条；日期必须是真实公历日期。
 	删除所有“[文字]”“[文本]”技术标记。
 		本条是明确约定抽取训练样本：schedule 必须恰好 1 项，并与 confirmed_schedule 的 date、owner、time 一致；
-	task 仅保留最终正文能支持的核心活动与细节；owner 必须是 participants[0]。逐条确认绿色气泡中能直接读到最终任务、M月D日和
+	task 仅保留最终正文能支持的核心活动与细节；owner 必须是 participants[0]。逐条确认绿色气泡中能直接读到最终任务、无歧义的约定日期（{date_style_hint}）和
 	自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，也不能使用“时间不变”“还是老地方”等模糊代称。
 	如果出现“M月D日HH:MM + 完整任务标题”的日历记录式台词，改成“8月25日晚上七点半我过去”
 	这类真实语序；schedule.time 仍保持 HH:MM。绿色方不得重复前文已经清楚的长任务名称，整段最终日期

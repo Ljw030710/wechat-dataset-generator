@@ -4,6 +4,7 @@
 import datetime
 
 import dataset_generation
+import date_expressions
 
 GROUP_SCENE_FORMULA = "群聊关系 + 眼前事项 + 成员状态 + 明确约定 + 自然落点"
 CONFIRMED_SCHEDULE_KEYS = ("owner", "task", "date", "time", "note")
@@ -51,6 +52,7 @@ def generate_group_one(
     sequence: int,
     *,
     reference_date: datetime.date | None = None,
+    date_style: date_expressions.DateStyle | None = None,
 ) -> dict:
     """Four-link group chain derived from the supplied group-design document."""
     message_count = 10 + (sequence - 1) % 3
@@ -58,6 +60,10 @@ def generate_group_one(
     generation_date = (
         reference_date or dataset_generation.sample_reference_date()
     ).isoformat()
+    chosen_date_style = date_style or date_expressions.choose_date_style(
+        sequence
+    )
+    date_style_hint = date_expressions.date_style_instruction(chosen_date_style)
     brief = client.complete(
         "你是微信群聊场景策划。你只设计群体聊天蓝图，不写对话，只输出合法 JSON。",
         f"""本次开放创作要求：{direction}
@@ -99,6 +105,7 @@ def generate_group_one(
 	   time 为 HH:MM；note 只放地点、携带物或条件，没有则为空字符串。今天是 {generation_date}，
 	   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。
 	10. 日期、星期和 confirmed_schedule 必须符合真实公历；不确定星期时只写日期，不要猜“周几”。
+	11. {date_style_hint}
 
 	输出字段固定为 group_name, group_relationship, common_task, participants, temporary_conflict, detail_clues,
 	final_result, confirmed_schedule, safety_note。""",
@@ -138,7 +145,7 @@ def generate_group_one(
 		  不得每条都推进安排。
 			- final_summary 记录 confirmed_schedule 已经成立；不要求某个成员逐字总结。
 	- 必须给 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担或接受 task，并由其
-	  绿色气泡直接说出 date 对应的“M月D日”和自然但无歧义的钟点。消息里优先规划“晚上七点半”
+	  绿色气泡按以下要求说出 date 对应的日期和自然但无歧义的钟点（{date_style_hint}）。消息里优先规划“晚上七点半”
 	  “下午3点”这类口语，禁止把“M月D日HH:MM”拼成日历字段。日期、时间和任务可以分布
 	  在相邻两条绿色消息中，但不能只由其他成员的白色消息提供，也不能只写“我也去”“时间不变”。
 	  任务用当事人会说的短动作，不照抄 confirmed_schedule.task 的完整书面标题；note 非空时也必须进入绿色消息节拍。
@@ -196,7 +203,7 @@ participants 使用 2–3 个汉字的正式中文姓名；所有 speaker 和 sc
 不能改用昵称、称谓、简称或代号。
 			schedule 必须恰好 1 项，沿用 confirmed_schedule 的 date, owner, task, time, note，
 		不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。共同活动只标记一次，不要按参与者复制成多项。
-		participants[0] 的绿色气泡必须亲自承担或接受该任务，并清楚出现“M月D日”和自然但无歧义的钟点；
+		participants[0] 的绿色气泡必须亲自承担或接受该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；
 		可以拆成相邻两条绿色消息以保持自然，但不能只靠其他成员补全。note 非空时必须在绿色气泡中说出。
 		旧方案被替代后，绿色方必须重新说清最终日期和时间。
 group_name 必须沿用蓝图中的自然群名；topic 用来概括这次聊天内容，二者不能混用。禁止把群名
@@ -243,7 +250,7 @@ conversation_id 暂用 conv_group_draft_{sequence:04d}。
 		    同时保留少量无任务信息但有人情味的承接句。
 		15. 删除“X人同行，确认”“分工明确”“方案通过”“大家一致同意”等会议记录式表达；正式通知群也要
 		    让回应像具体的人，而不是状态回执机器人。
-	16. 逐条确认绿色气泡能直接读到最终任务、M月D日和自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，
+	16. 逐条确认绿色气泡能直接读到最终任务、无歧义的约定日期（{date_style_hint}）和自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，
 		    也不能使用“时间不变”“我也去”等模糊代称；note 非空时只保留蓝图已有且绿色气泡明确提到的内容写入 schedule.note，禁止编造，正文未提到时改为空字符串 ""。
 	17. 若绿色台词像“M月D日HH:MM + 完整任务标题”的日历记录，改成“8月25日晚上七点半我过去”
 	    这类真实语序；schedule.time 仍保持 HH:MM。绿色方不要重复前文已经说清的长任务名称，最终日期

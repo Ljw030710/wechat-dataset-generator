@@ -32,6 +32,7 @@ from typing import Literal
 
 from dotenv import dotenv_values
 
+import date_expressions
 from conversation_identity import image_filename
 from conversation_identity import validate_conversation_ids
 from schedule_evidence import SCHEDULE_GROUNDING_RULES
@@ -1212,6 +1213,28 @@ def _has_green_text_overlap(
     )
 
 
+def _green_resolved_dates(
+    messages: list[Any], green_name: str
+) -> set[datetime.date]:
+    """Resolve all unambiguous dates mentioned in green bubbles by message date."""
+    dates: set[datetime.date] = set()
+    for message in messages:
+        if (
+            not isinstance(message, dict)
+            or message.get("speaker") != green_name
+            or not isinstance(message.get("text"), str)
+            or not isinstance(message.get("time"), str)
+        ):
+            continue
+        msg_date = datetime.datetime.strptime(
+            message["time"], "%Y-%m-%d %H:%M"
+        ).date()
+        dates.update(
+            date_expressions.resolve_date_mentions(message["text"], msg_date)
+        )
+    return dates
+
+
 def validate_private_training_schedule(value: dict[str, Any]) -> None:
     """Require one future agreement stated explicitly in green bubbles."""
     participants = value.get("participants")
@@ -1255,16 +1278,12 @@ def validate_private_training_schedule(value: dict[str, Any]) -> None:
         and message.get("speaker") == green_name
         and isinstance(message.get("text"), str)
     )
-    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d")
-    date_tokens = (
-        item["date"],
-        f"{schedule_date.year}年{schedule_date.month}月{schedule_date.day}日",
-        f"{schedule_date.month}月{schedule_date.day}日",
-        f"{schedule_date.month}月{schedule_date.day}号",
-    )
-    if not any(token in green_text for token in date_tokens):
+    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d").date()
+    resolved_dates = _green_resolved_dates(messages, green_name)
+    if schedule_date not in resolved_dates:
         raise ValueError(
-            "绿色气泡必须直接写出最终约定的 M月D日，不能只靠白色气泡或相对代称"
+            "绿色气泡必须直接写出可换算为最终日期的明确表达"
+            "（如 M月D日、明天或下周三），不能只靠白色气泡或有歧义的当天周几"
         )
     if not green_text_has_explicit_time(green_text, item["time"]):
         raise ValueError(
@@ -1331,15 +1350,13 @@ def validate_group_training_schedule(value: dict[str, Any]) -> None:
         and message.get("speaker") == green_name
         and isinstance(message.get("text"), str)
     )
-    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d")
-    date_tokens = (
-        item["date"],
-        f"{schedule_date.year}年{schedule_date.month}月{schedule_date.day}日",
-        f"{schedule_date.month}月{schedule_date.day}日",
-        f"{schedule_date.month}月{schedule_date.day}号",
-    )
-    if not any(token in green_text for token in date_tokens):
-        raise ValueError("群聊绿色气泡必须直接写出最终约定的 M月D日")
+    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d").date()
+    resolved_dates = _green_resolved_dates(messages, green_name)
+    if schedule_date not in resolved_dates:
+        raise ValueError(
+            "群聊绿色气泡必须直接写出可换算为最终日期的明确表达"
+            "（如 M月D日、明天或下周三）"
+        )
     if not green_text_has_explicit_time(green_text, item["time"]):
         raise ValueError(
             "群聊绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
