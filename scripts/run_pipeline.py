@@ -42,6 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="使用已有会话 JSON，跳过模型生成；与 -n 互斥",
     )
     parser.add_argument("--direction", help="模型生成的创作方向")
+    parser.add_argument(
+        "--mix",
+        help="按日程数分配比例，例如 1:0.55,0:0.20,2:0.20,3:0.05；与 --source 互斥",
+    )
     parser.add_argument("--font", help="本地中文 .ttf 或 .ttc 字体路径")
     parser.add_argument(
         "--width", type=int, default=900, help="截图宽度，默认 900"
@@ -62,8 +66,10 @@ def main(argv: list[str] | None = None) -> int:
     """Run all stages in order, preserving completed work if a stage fails."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.source is not None and args.direction is not None:
-        parser.error("--source 使用已有数据，不能同时指定 --direction")
+    if args.source is not None and (
+        args.direction is not None or args.mix is not None
+    ):
+        parser.error("--source 使用已有数据，不能同时指定 --direction 或 --mix")
     output = args.output or pathlib.Path("output/pipeline") / args.chat_type
     source = output / "conversations.json"
     images = output / "images"
@@ -85,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--width 不能小于 600")
         if args.delay < 0:
             raise ValueError("--delay 不能为负数")
+        if args.mix is not None:
+            dataset_generation.parse_schedule_mix(args.mix)
         font = wechat_screenshot.resolve_font(args.font)
         # Check render resources before incurring generation costs.
         wechat_screenshot.load_fonts(font, args.width / 900)
@@ -105,14 +113,19 @@ def main(argv: list[str] | None = None) -> int:
         stage = "会话生成" if args.source is None else "会话读取"
         print(f"[1/3] {stage}", flush=True)
         if args.source is None:
+            generate_kwargs: dict[str, object] = {
+                "generator": generator,
+                "direction": args.direction,
+                "delay": args.delay,
+                "client": client,
+            }
+            if args.mix is not None:
+                generate_kwargs["mix"] = args.mix
             rows = dataset_generation.generate_dataset(
                 args.chat_type,
                 count,
                 source,
-                generator=generator,
-                direction=args.direction,
-                delay=args.delay,
-                client=client,
+                **generate_kwargs,  # type: ignore[arg-type]
             )
         else:
             loader = (

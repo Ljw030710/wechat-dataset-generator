@@ -15,23 +15,22 @@ GROUP_ROLE_GUIDANCE = """group_role 描述成员在这段聊天里的自然位�
 	有人可以只回一句，也可以两个人聊了大半段，其他人后来才插进来。"""
 
 
-def group_schedule_brief_contract(
-    brief: dict, participant_names: list[str]
+def _validate_confirmed_group_item(
+    item: object, participant_names: list[str], label: str
 ) -> dict:
-    """Lock one extraction-ready green-user agreement before drafting."""
-    item = brief.get("confirmed_schedule")
+    """Validate one confirmed_schedule object inside a group brief."""
     if (
         not isinstance(item, dict)
         or tuple(item.keys()) != CONFIRMED_SCHEDULE_KEYS
     ):
         raise ValueError(
-            f"群聊蓝图 confirmed_schedule 字段及顺序必须为 {CONFIRMED_SCHEDULE_KEYS}"
+            f"群聊蓝图 {label} 字段及顺序必须为 {CONFIRMED_SCHEDULE_KEYS}"
         )
     for key in ("owner", "task", "date", "time"):
         if not isinstance(item.get(key), str) or not item[key].strip():
-            raise ValueError(f"群聊蓝图 confirmed_schedule.{key} 不能为空")
+            raise ValueError(f"群聊蓝图 {label}.{key} 不能为空")
     if not isinstance(item.get("note"), str):
-        raise ValueError("群聊蓝图 confirmed_schedule.note 必须是字符串")
+        raise ValueError(f"群聊蓝图 {label}.note 必须是字符串")
     if item["owner"] != participant_names[0]:
         raise ValueError(
             "群聊蓝图的明确约定必须由 participants[0]（绿色气泡）负责或参与"
@@ -46,6 +45,51 @@ def group_schedule_brief_contract(
     return item
 
 
+def group_schedule_brief_contract(
+    brief: dict,
+    participant_names: list[str],
+    *,
+    expected_count: int = 1,
+) -> dict | list[dict]:
+    """Lock 0–3 extraction-ready green-user agreements before drafting."""
+    if expected_count not in (0, 1, 2, 3):
+        raise ValueError(f"schedule_count 必须是 0–3，当前为 {expected_count}")
+    raw = brief.get("confirmed_schedule")
+    if expected_count == 0:
+        if raw != []:
+            raise ValueError(
+                "无日程群聊蓝图的 confirmed_schedule 必须为空数组 []"
+            )
+        return []
+    if expected_count == 1:
+        if isinstance(raw, list) and len(raw) == 1:
+            return _validate_confirmed_group_item(
+                raw[0], participant_names, "confirmed_schedule[0]"
+            )
+        return _validate_confirmed_group_item(
+            raw, participant_names, "confirmed_schedule"
+        )
+    if not isinstance(raw, list) or len(raw) != expected_count:
+        raise ValueError(
+            f"多日程群聊蓝图的 confirmed_schedule 必须是长度为 {expected_count} 的数组"
+        )
+    items: list[dict] = []
+    seen_slots: set[tuple[str, str]] = set()
+    for index, entry in enumerate(raw):
+        validated = _validate_confirmed_group_item(
+            entry, participant_names, f"confirmed_schedule[{index}]"
+        )
+        slot = (validated["date"], validated["time"])
+        if slot in seen_slots:
+            raise ValueError(
+                "群聊蓝图多日程各项的日期和时间不能完全相同："
+                f"{validated['date']} {validated['time']}"
+            )
+        seen_slots.add(slot)
+        items.append(validated)
+    return items
+
+
 def generate_group_one(
     client: dataset_generation.ChatCompletionClient,
     direction: str,
@@ -53,8 +97,11 @@ def generate_group_one(
     *,
     reference_date: datetime.date | None = None,
     date_style: date_expressions.DateStyle | None = None,
+    schedule_count: int = 1,
 ) -> dict:
     """Four-link group chain derived from the supplied group-design document."""
+    if schedule_count not in (0, 1, 2, 3):
+        raise ValueError(f"schedule_count 必须是 0–3，当前为 {schedule_count}")
     message_count = 10 + (sequence - 1) % 3
     participant_count = 3 + (sequence - 1) % 3
     generation_date = (
@@ -64,6 +111,75 @@ def generate_group_one(
         sequence
     )
     date_style_hint = date_expressions.date_style_instruction(chosen_date_style)
+
+    if schedule_count == 0:
+        neg_label, neg_desc = dataset_generation.negative_scenario_guidance(
+            sequence
+        )
+        brief_schedule_rules = (
+            f"\t8. 本条是无日程负样本，场景类型限定为【{neg_label}】：{neg_desc}\n"
+            "\t   聊天结束时不得留下由 participants[0]（绿色气泡用户）明确确认且日期、钟点齐全的有效未来日程。\n"
+            f"\t9. participants[0] 是截图右侧绿色气泡用户。今天是 {generation_date}，聊天发生在该日期；\n"
+            "\t   confirmed_schedule 必须为空数组 []。"
+        )
+        beat_schedule_rule = (
+            f"\t- 本条是无日程负样本（{neg_label}）：{neg_desc}\n"
+            "\t  聊天结束时不得存在由 participants[0] 确认且日期与具体钟点均已敲定的未来日程。"
+        )
+        draft_schedule_rule = f"\t\t本条是无日程负样本（{neg_label}）：schedule 必须为空数组 []，不得让绿色用户敲定新的明确日期和钟点。"
+        review_schedule_rule = (
+            f"\t12. 本条是无日程负样本（{neg_label}）：schedule 必须为空数组 []。\n"
+            "\t16. 逐条核查绿色气泡，确认没有遗漏任何由绿色用户确认且日期与具体钟点明确的未来约定。"
+        )
+    elif schedule_count == 1:
+        brief_schedule_rules = (
+            "\t8. 本条不能只是围观、闲聊、回忆、投票未决或处理已经结束的即时小事。约定不必总是聚会或改期，\n"
+            "\t   但必须能明确回答“绿色用户做什么、哪天、几点”；task 禁止使用“处理事情”等空泛表述。\n"
+            "\t9. participants[0] 是截图右侧绿色气泡用户，也是约定的 owner。confirmed_schedule 字段固定为\n"
+            "\t   owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，\n"
+            f"\t   time 为 HH:MM；note 只放地点、携带物或条件，没有则为空字符串。今天是 {generation_date}，\n"
+            "\t   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。"
+        )
+        beat_schedule_rule = (
+            "\t- 必须给 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担或接受 task，并由其\n"
+            f"\t  绿色气泡按以下要求说出 date 对应的日期和自然但无歧义的钟点（{date_style_hint}）。"
+        )
+        draft_schedule_rule = (
+            "\t\t\tschedule 必须恰好 1 项，沿用 confirmed_schedule 的 date, owner, task, time, note，\n"
+            '\t\t不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。共同活动只标记一次，不要按参与者复制成多项。\n'
+            f"\t\tparticipants[0] 的绿色气泡必须亲自承担或接受该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；"
+        )
+        review_schedule_rule = (
+            "\t12. 对照 final_result、final_summary 和 schedule 检查日期、时间、地点与分工；冲突中的旧方案\n"
+            "\t不得出现在解决后的消息或最终确认中。\n"
+            "\t\t\t    schedule 必须恰好 1 项，并与 confirmed_schedule 的 date、owner、time 一致，task 仅保留最终正文支持的核心活动与细节；\n"
+            "\t\t\t    owner 必须是 participants[0]，禁止给每位成员各复制一项。\n"
+            f"\t16. 逐条确认绿色气泡能直接读到最终任务、无歧义的约定日期（{date_style_hint}）和自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，"
+        )
+    else:
+        brief_schedule_rules = (
+            f"\t8. 本条是多日程群聊样本：聊天结束时必须自然形成恰好 {schedule_count} 项由绿色用户明确参与或负责的未来约定，\n"
+            "\t   各项的日期和时间不能完全相同；task 禁止空泛表述。\n"
+            f"\t9. participants[0] 是截图右侧绿色气泡用户，也是全部 {schedule_count} 项约定的 owner。confirmed_schedule 必须是长度为 {schedule_count} 的数组，\n"
+            "\t   每项字段固定为 owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，\n"
+            f"\t   time 为 HH:MM；note 只放地点、携带物或条件，没有则为空字符串。今天是 {generation_date}，\n"
+            "\t   聊天发生在该日期，每项约定都必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。"
+        )
+        beat_schedule_rule = (
+            f"\t- 本条包含 {schedule_count} 项绿色用户日程：请为 participants[0] 安排足够且分散的绿色消息节拍，\n"
+            f"\t  让每一项的任务、日期（{date_style_hint}）和自然但无歧义的钟点都在绿色气泡中说清。"
+        )
+        draft_schedule_rule = (
+            f"\t\t\tschedule 必须恰好 {schedule_count} 项，依次沿用 confirmed_schedule 各元素的 date, owner, task, time, note，\n"
+            '\t\t各项日期与时间不得完全相同；note 只放绿色气泡中实际提到的内容，没有则写 ""。\n'
+            f"\t\tparticipants[0] 的绿色气泡必须分别说清每一项的任务、日期和自然但无歧义的钟点（{date_style_hint}）；"
+        )
+        review_schedule_rule = (
+            f"\t12. 对照 final_result、final_summary 和 schedule：schedule 必须恰好 {schedule_count} 项，\n"
+            "\t各项日期与时间不得完全相同，owner 均必须是 participants[0]。\n"
+            f"\t16. 逐项确认绿色气泡都能直接读到对应任务、无歧义的约定日期（{date_style_hint}）和自然但无歧义的钟点，"
+        )
+
     brief = client.complete(
         "你是微信群聊场景策划。你只设计群体聊天蓝图，不写对话，只输出合法 JSON。",
         f"""本次开放创作要求：{direction}
@@ -91,19 +207,13 @@ def generate_group_one(
 	   不要把群聊写成项目管理会议。temporary_conflict 只在生活中自然发生时使用；
    没有明显冲突就写“无明显冲突”，禁止为了完整结构强造记错日期、突然加班或天气变化。
 	4. detail_clues 给出 2–4 个群成员顺手会提到的具体细节，不要凑成时间、地点、人数、分工四件套。
-		5. final_result 记录聊天停下时大家知道的状态；本条必须形成恰好一个未来仍需执行的明确约定，
-		   但最后一条不必把它复述成会议纪要。
+		5. final_result 记录聊天停下时大家知道的状态；最后一条不必把它复述成会议纪要。
 6. group_name 是群成员长期会使用的自然群名，2–12 个字符；优先来自成员关系、固定场域、共同爱好、
    内部称呼或轻微玩笑，不能只是本次活动名称。不要默认套用“周末小分队”“周末搭子群”“XX小分队”
    “XX行动组”“周末去哪儿”等万能群名，也不要包含括号中的人数。
 7. 事件低风险，不含真实隐私；只有服务评价或证言场景才标明“模拟案例”，普通生活场景的
    topic 和消息中不要出现“模拟案例”。
-	8. 本条不能只是围观、闲聊、回忆、投票未决或处理已经结束的即时小事。约定不必总是聚会或改期，
-	   但必须能明确回答“绿色用户做什么、哪天、几点”；task 禁止使用“处理事情”等空泛表述。
-	9. participants[0] 是截图右侧绿色气泡用户，也是约定的 owner。confirmed_schedule 字段固定为
-	   owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，
-	   time 为 HH:MM；note 只放地点、携带物或条件，没有则为空字符串。今天是 {generation_date}，
-	   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。
+{brief_schedule_rules}
 	10. 日期、星期和 confirmed_schedule 必须符合真实公历；不确定星期时只写日期，不要猜“周几”。
 	11. {date_style_hint}
 
@@ -112,7 +222,9 @@ def generate_group_one(
         temperature=1.0,
     )
     brief_names, _ = dataset_generation.group_brief_contract(brief)
-    confirmed_schedule = group_schedule_brief_contract(brief, brief_names)
+    confirmed_schedule = group_schedule_brief_contract(
+        brief, brief_names, expected_count=schedule_count
+    )
     brief_focus = dataset_generation.compact_json(
         {key: brief.get(key) for key in ("group_name", "common_task")}
     )
@@ -143,10 +255,9 @@ def generate_group_one(
 - 可以有消息交叉、延迟回应、自然称呼或熟人间的省略，但不要为了技巧牺牲可读性。
 		- 信息逐步出现，至少两个 detail_clues 分散进入不同消息；至少 3 条消息只是在回应、追问、接梗或补充感受，
 		  不得每条都推进安排。
-			- final_summary 记录 confirmed_schedule 已经成立；不要求某个成员逐字总结。
-	- 必须给 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担或接受 task，并由其
-	  绿色气泡按以下要求说出 date 对应的日期和自然但无歧义的钟点（{date_style_hint}）。消息里优先规划“晚上七点半”
-	  “下午3点”这类口语，禁止把“M月D日HH:MM”拼成日历字段。日期、时间和任务可以分布
+			- final_summary 记录聊天结束时与 confirmed_schedule 一致的最终状态；不要求某个成员逐字总结。
+{beat_schedule_rule}
+	  消息里优先规划“晚上七点半”“下午3点”这类口语，禁止把“M月D日HH:MM”拼成日历字段。日期、时间和任务可以分布
 	  在相邻两条绿色消息中，但不能只由其他成员的白色消息提供，也不能只写“我也去”“时间不变”。
 	  任务用当事人会说的短动作，不照抄 confirmed_schedule.task 的完整书面标题；note 非空时也必须进入绿色消息节拍。
 	- 最后一个 beat 使用符合该人物习惯的短动作或回应自然收尾，不得照抄固定结束语；只要不推翻
@@ -193,17 +304,14 @@ beats 每项字段固定为 speaker, stage, reply_to, key_detail, message_form�
 		除正式工作通知外，不要写“X人同行，确认”“分工明确”“方案通过”“大家一致同意”这类会议记录句。
 		不要默认把聊天写成“有人发通知—大家报状态—主持人总结”；至少 3 条消息可以只是追问、接梗、
 		迟到的回应或和熟人有关的小插曲，不新增任务事实。
-	整段最多只有一条消息可以同时完整写出日期、时间、地点或多人分工，其他人用上下文能懂的简称和指代。
 	不要把 schedule.task 当作台词照抄。前文已说清对象时，绿色方只需说“我去拿”“我带过去”
 	或“我晚点发群里”。日期与时间写成自然语序，例如“8月25日晚上七点半我过去”，禁止
-	“8月25日19:30领取物品”这种标签式句子。整段最多明确说一次最终日期和钟点。
+	“8月25日19:30领取物品”这种标签式句子。
 message_form 为 plain_text 时只输出对话正文，严禁添加“[文字]”或“[文本]”；只有规划中唯一的
 媒体 beat 才能保留对应提示。最后一条要自然落地，可以是动作、短回应或顺手提醒，不能再提问或提出新建议。
 participants 使用 2–3 个汉字的正式中文姓名；所有 speaker 和 schedule.owner 必须逐字复制该姓名，
 不能改用昵称、称谓、简称或代号。
-			schedule 必须恰好 1 项，沿用 confirmed_schedule 的 date, owner, task, time, note，
-		不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。共同活动只标记一次，不要按参与者复制成多项。
-		participants[0] 的绿色气泡必须亲自承担或接受该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；
+{draft_schedule_rule}
 		可以拆成相邻两条绿色消息以保持自然，但不能只靠其他成员补全。note 非空时必须在绿色气泡中说出。
 		旧方案被替代后，绿色方必须重新说清最终日期和时间。
 group_name 必须沿用蓝图中的自然群名；topic 用来概括这次聊天内容，二者不能混用。禁止把群名
@@ -240,21 +348,16 @@ conversation_id 暂用 conv_group_draft_{sequence:04d}。
 10. 删除所有“[文字]”“[文本]”技术标记；最后一条不得以问号、建议或待确认为结尾，但也不要强行
     写成“最终确定如下”的总结。
 11. 逐条检查 text 不超过 24 个字符；超长时改写成意思完整的自然短句，禁止截断词语。
-	12. 对照 final_result、final_summary 和 schedule 检查日期、时间、地点与分工；冲突中的旧方案
-	不得出现在解决后的消息或最终确认中。
-			    schedule 必须恰好 1 项，并与 confirmed_schedule 的 date、owner、time 一致，task 仅保留最终正文支持的核心活动与细节；
-			    owner 必须是 participants[0]，禁止给每位成员各复制一项。
+{review_schedule_rule}
 13. 用真实公历核对“X月X日周几”和 schedule；无法确定时删除星期，只保留数字日期。
 	14. 若成员逐个汇报、逐个确认、频繁复述前文，或交换头像后语气没有区别，改成不对称的真实群聊；
 		    整段保留 3–5 条 2–7 个字的短回应，其余多数消息补足到 8–18 个字，避免全篇电报体；
 		    同时保留少量无任务信息但有人情味的承接句。
 		15. 删除“X人同行，确认”“分工明确”“方案通过”“大家一致同意”等会议记录式表达；正式通知群也要
 		    让回应像具体的人，而不是状态回执机器人。
-	16. 逐条确认绿色气泡能直接读到最终任务、无歧义的约定日期（{date_style_hint}）和自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，
 		    也不能使用“时间不变”“我也去”等模糊代称；note 非空时只保留蓝图已有且绿色气泡明确提到的内容写入 schedule.note，禁止编造，正文未提到时改为空字符串 ""。
 	17. 若绿色台词像“M月D日HH:MM + 完整任务标题”的日历记录，改成“8月25日晚上七点半我过去”
-	    这类真实语序；schedule.time 仍保持 HH:MM。绿色方不要重复前文已经说清的长任务名称，最终日期
-	    和钟点整段只明确说一次。若结尾只是“稳了、妥了、记下了、收到、到时见”，改成承接群内
+	    这类真实语序；schedule.time 仍保持 HH:MM。绿色方不要重复前文已经说清的长任务名称。若结尾只是“稳了、妥了、记下了、收到、到时见”，改成承接群内
 	    某个具体细节的反应，或让聊天自然停在一条具体提醒上。
 
 {dataset_generation.schema_instruction("group")}""",
@@ -264,7 +367,11 @@ conversation_id 暂用 conv_group_draft_{sequence:04d}。
         f"conv_group_{datetime.datetime.now():%Y%m%d_%H%M%S}_{sequence:04d}"
     )
     return dataset_generation.validate_with_repair(
-        client, reviewed, "group", group_plan=locked_plan
+        client,
+        reviewed,
+        "group",
+        group_plan=locked_plan,
+        expected_schedule_count=schedule_count,
     )
 
 

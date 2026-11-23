@@ -14,6 +14,7 @@ import datetime
 import difflib
 import email.utils
 import http.client
+import inspect
 import json
 import math
 import os
@@ -428,6 +429,99 @@ MAX_BACKOFF_SECONDS = 30.0
 DEFAULT_REFERENCE_START = datetime.date(2024, 1, 1)
 DEFAULT_REFERENCE_END = datetime.date(2028, 12, 31)
 YEAR_END_SAMPLE_RATIO = 0.05
+DEFAULT_SCHEDULE_MIX = "1:0.55,0:0.20,2:0.20,3:0.05"
+NEGATIVE_SCENARIO_TYPES: tuple[tuple[str, str], ...] = (
+    (
+        "只是闲聊",
+        "自然聊近况、分享刚发生的小事或互相打趣，不形成任何未来日程约定。",
+    ),
+    (
+        "提议后被拒绝",
+        "有人提议某个未来活动或帮忙，但绿色方明确拒绝或表示去不了，最终没有成立约定。",
+    ),
+    (
+        "已取消",
+        "原本定好的安排在聊天中被取消，且未敲定新的替代时间，最终有效日程为空。",
+    ),
+    (
+        "只有白色方的安排",
+        "其他参与者（白色气泡）提到了自己或他人的明确未来时间安排，但绿色方仅回应或关心，本人不参与也不承担任务。",
+    ),
+    (
+        "时间没说定",
+        "聊到未来可能要做的事，但直到聊天结束都没定下具体日期或具体钟点（如“改天再看”“有空再约”）。",
+    ),
+)
+
+
+def parse_schedule_mix(spec: str) -> dict[int, float]:
+    """Parse a schedule-count mix string such as '1:0.55,0:0.20,2:0.20,3:0.05'.
+
+    Returns:
+        Normalized weights keyed by schedule count k in {0, 1, 2, 3}.
+
+    Raises:
+        ValueError: Syntax, keys, or weights are invalid.
+    """
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("--mix 不能为空，格式如 1:0.55,0:0.20,2:0.20,3:0.05")
+    raw: dict[int, float] = {}
+    for token in spec.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"--mix 格式无效：{part!r}，应为 数量:比例")
+        key_text, weight_text = part.split(":", maxsplit=1)
+        try:
+            count_key = int(key_text.strip())
+            weight = float(weight_text.strip())
+        except ValueError as error:
+            raise ValueError(f"--mix 数值无效：{part!r}") from error
+        if count_key not in (0, 1, 2, 3):
+            raise ValueError(f"--mix 日程数量只能是 0、1、2 或 3：{count_key}")
+        if count_key in raw:
+            raise ValueError(f"--mix 包含重复的日程数量：{count_key}")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"--mix 比例必须是非负有限数字：{part!r}")
+        raw[count_key] = weight
+    total = sum(raw.values())
+    if total <= 0:
+        raise ValueError("--mix 比例之和必须大于 0")
+    return {key: value / total for key, value in raw.items() if value > 0}
+
+
+def choose_schedule_count(sequence: int, mix: dict[int, float]) -> int:
+    """Deterministically assign target schedule count k for 1-based sequence.
+
+    Uses smooth deficit allocation so every prefix matches the target ratios
+    closely without depending on batch size or randomness.
+    """
+    if sequence < 1:
+        raise ValueError("sequence 必须至少为 1")
+    if not mix:
+        raise ValueError("mix 不能为空")
+    counts = {key: 0 for key in mix}
+    chosen = 1
+    for step in range(1, sequence + 1):
+        chosen = max(
+            mix,
+            key=lambda key: (
+                round(step * mix[key] - counts[key], 12),
+                mix[key],
+                1 if key == 1 else 0,
+                -key,
+            ),
+        )
+        counts[chosen] += 1
+    return chosen
+
+
+def negative_scenario_guidance(sequence: int) -> tuple[str, str]:
+    """Rotate across the five negative-sample categories deterministically."""
+    return NEGATIVE_SCENARIO_TYPES[
+        (sequence - 1) % len(NEGATIVE_SCENARIO_TYPES)
+    ]
 
 
 def sample_reference_date(
@@ -782,6 +876,7 @@ def validate_with_repair(
     max_repairs: int = 2,
     group_plan: dict[str, Any] | None = None,
     private_plan: dict[str, Any] | None = None,
+    expected_schedule_count: int = 1,
 ) -> dict[str, Any]:
     """Normalize a draft, then ask the model to repair validation failures.
 
@@ -793,6 +888,7 @@ def validate_with_repair(
             validation attempt.
         group_plan: Optional accepted group roster and message plan.
         private_plan: Optional accepted private roster and message plan.
+        expected_schedule_count: Target number of green schedules (0–3).
 
     Returns:
         A validated conversation with the original conversation ID preserved.
@@ -805,6 +901,20 @@ def validate_with_repair(
     candidate = value
     conversation_id = value.get("conversation_id")
     last_error: ValueError | None = None
+    if expected_schedule_count == 0:
+        schedule_repair_rule = "本条是无日程负样本：schedule 必须为空数组 []，聊天中不得存在绿色方确认的有效未来日程。"
+    elif expected_schedule_count == 1:
+        schedule_repair_rule = (
+            "本条明确约定训练样本必须有且仅有 1 项 schedule，owner 必须是 participants[0]；"
+            "该绿色发送者的消息正文必须直接出现最终任务、可换算的明确日期（如 M月D日、明天或下周三）"
+            "和无歧义的具体钟点；禁止把“M月D日HH:MM”粘成日历字段，不要照抄 schedule.task 的书面标题。"
+        )
+    else:
+        schedule_repair_rule = (
+            f"本条多日程训练样本必须恰好包含 {expected_schedule_count} 项 schedule，"
+            "各项的 date 和 time 不能完全相同，owner 均必须是 participants[0]；"
+            "每一项的任务、可换算的明确日期、具体钟点以及非空 note 都必须在绿色气泡中有直接依据。"
+        )
     for repair_index in range(max_repairs + 1):
         candidate = normalize_schedule_datetimes(candidate)
         candidate = normalize_message_markers(candidate)
@@ -824,12 +934,18 @@ def validate_with_repair(
             validated = validate_conversation(candidate, chat_type)
             if group_plan is not None or private_plan is not None:
                 validate_calendar_mentions(validated)
-                validate_natural_dialogue(validated)
+                validate_natural_dialogue(
+                    validated, max_schedules=max(1, expected_schedule_count)
+                )
                 validate_human_dialogue_style(validated)
             if chat_type == "private" and private_plan is not None:
-                validate_private_training_schedule(validated)
+                validate_private_training_schedule(
+                    validated, expected_count=expected_schedule_count
+                )
             if chat_type == "group" and group_plan is not None:
-                validate_group_training_schedule(validated)
+                validate_group_training_schedule(
+                    validated, expected_count=expected_schedule_count
+                )
                 validate_closed_group_ending(validated)
             if group_plan is not None or private_plan is not None:
                 validate_schedule_evidence(client, validated)
@@ -843,7 +959,7 @@ def validate_with_repair(
                 f"""待修复会话：{compact_json(candidate)}
 校验错误：{error}
 
-若错误为标签缺少正文依据，优先从 task 删除正文未支持的附加细节，不得把隐含背景补写进台词来通过检查。
+若错误为标签缺少正文依据，优先从 task 或 note 删除正文未支持的附加细节，不得把隐含背景补写进台词来通过检查。
 不能删去核心活动来掩盖错误；若核心约定没有成立，应修复约定表达并重新核验，无法修复时本条会被拒绝。
 
 	请只修复导致错误的字段。若短消息过多形成电报体，把其中一部分补成 8–18 字、带具体上下文的
@@ -854,11 +970,7 @@ speaker 和 schedule.owner 必须逐字复制 participants 括号前姓名，禁
 群聊不得在 participants 之外临时新增发言者。
 schedule 中日期必须是真实存在的 YYYY-MM-DD，时间必须是 HH:MM；
 schedule 只保留聊天结束时仍有效的未来安排。消息文字不得超过 28 个字符。
-私聊明确约定训练样本必须有且仅有 1 项 schedule，owner 必须是 participants[0]；
-该绿色发送者的消息正文必须直接出现最终任务、M月D日和无歧义的具体钟点；消息里优先写
-“晚上七点半”“下午3点”这类自然时间，禁止把“M月D日HH:MM”粘成日历字段。
-不能只靠白色消息补全，也不要让绿色方照抄 schedule.task 的书面标题。
-群聊明确约定训练样本使用相同规则：唯一 schedule 必须属于 participants[0]，并能从其绿色气泡直接读取。
+{schedule_repair_rule}
 输出完整 JSON 对象，不要解释。
 
 {schema_instruction(chat_type)}""",
@@ -1035,7 +1147,9 @@ def validate_closed_group_ending(value: dict[str, Any]) -> None:
         )
 
 
-def validate_natural_dialogue(value: dict[str, Any]) -> None:
+def validate_natural_dialogue(
+    value: dict[str, Any], *, max_schedules: int = 1
+) -> None:
     """Check dialogue traits that prompt instructions alone cannot guarantee."""
     messages = value.get("messages")
     if not isinstance(messages, list):
@@ -1059,9 +1173,9 @@ def validate_natural_dialogue(value: dict[str, Any]) -> None:
             f"活人感失衡：2–7 字的短消息最多保留 6 条，当前有 {short_count} 条，像电报体"
         )
     schedule = value.get("schedule")
-    if isinstance(schedule, list) and len(schedule) > 1:
+    if isinstance(schedule, list) and len(schedule) > max_schedules:
         raise ValueError(
-            f"自然聊天的 schedule 最多保留 1 项，当前有 {len(schedule)} 项，像任务清单"
+            f"自然聊天的 schedule 最多保留 {max_schedules} 项，当前有 {len(schedule)} 项，像任务清单"
         )
     robotic_patterns = (
         r"最终(?:确定|确认)",
@@ -1235,8 +1349,106 @@ def _green_resolved_dates(
     return dates
 
 
-def validate_private_training_schedule(value: dict[str, Any]) -> None:
-    """Require one future agreement stated explicitly in green bubbles."""
+def _validate_training_schedule_items(
+    *,
+    schedule: Any,
+    messages: list[Any],
+    green_name: str,
+    expected_count: int,
+    prefix: str,
+) -> None:
+    """Validate 0–3 future agreements owned and stated by the green sender."""
+    if expected_count not in (0, 1, 2, 3):
+        raise ValueError(f"expected_count 必须是 0–3，当前为 {expected_count}")
+    if not isinstance(schedule, list) or len(schedule) != expected_count:
+        if expected_count == 0:
+            raise ValueError(f"{prefix}无日程负样本的 schedule 必须为空数组 []")
+        if expected_count == 1:
+            raise ValueError(
+                f"{prefix}训练样本必须有且仅有 1 项明确未来约定，schedule 不能是空数组"
+            )
+        raise ValueError(
+            f"{prefix}多日程训练样本必须恰好包含 {expected_count} 项明确未来约定"
+        )
+    if expected_count == 0:
+        return
+
+    try:
+        latest_message_at = max(
+            datetime.datetime.strptime(message["time"], "%Y-%m-%d %H:%M")
+            for message in messages
+            if isinstance(message, dict)
+            and isinstance(message.get("time"), str)
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"无法核对{prefix}约定与消息时间") from error
+
+    green_text = " ".join(
+        message.get("text", "")
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("speaker") == green_name
+        and isinstance(message.get("text"), str)
+    )
+    resolved_dates = _green_resolved_dates(messages, green_name)
+    compact_green_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", green_text)
+    seen_slots: set[tuple[str, str]] = set()
+    owner_label = (
+        "右侧绿色气泡用户" if prefix == "群聊" else "右侧绿色气泡发送者"
+    )
+    date_prefix = f"{prefix}" if prefix == "群聊" else ""
+
+    for item in schedule:
+        if not isinstance(item, dict) or item.get("owner") != green_name:
+            raise ValueError(
+                f"{prefix} schedule.owner 必须是 participants[0]（{owner_label}）"
+            )
+        try:
+            scheduled_at = datetime.datetime.strptime(
+                f"{item['date']} {item['time']}", "%Y-%m-%d %H:%M"
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"无法核对{prefix}约定与消息时间") from error
+        if scheduled_at <= latest_message_at:
+            raise ValueError(
+                f"{date_prefix} schedule 必须是晚于聊天结束时间的未来约定".strip()
+            )
+        slot = (item["date"], item["time"])
+        if slot in seen_slots:
+            raise ValueError(
+                f"{prefix}多日程各项的日期和时间不能完全相同：{item['date']} {item['time']}"
+            )
+        seen_slots.add(slot)
+        if scheduled_at.date() not in resolved_dates:
+            raise ValueError(
+                f"{date_prefix}绿色气泡必须直接写出可换算为最终日期的明确表达"
+                "（如 M月D日、明天或下周三），不能只靠白色气泡或有歧义的当天周几"
+            )
+        if not green_text_has_explicit_time(green_text, item["time"]):
+            raise ValueError(
+                f"{date_prefix}绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
+            )
+        if not _has_green_text_overlap(
+            item.get("task", ""),
+            compact_green_text,
+            stop_bigrams={"安排", "事情", "任务", "处理", "确认"},
+        ):
+            raise ValueError(
+                f"{date_prefix}绿色气泡必须直接说明 schedule.task 的具体动作，不能只回复‘好’或‘到时见’"
+            )
+        note_text = item.get("note", "")
+        if isinstance(note_text, str) and note_text.strip():
+            if not _has_green_text_overlap(note_text, compact_green_text):
+                raise ValueError(
+                    f"{date_prefix} schedule.note 非空时必须在绿色气泡中直接提到，"
+                    "不得写入未表达的补充信息".strip()
+                )
+
+
+def validate_private_training_schedule(
+    value: dict[str, Any], *, expected_count: int = 1
+) -> None:
+    """Require expected_count future agreements stated in green bubbles."""
     participants = value.get("participants")
     messages = value.get("messages")
     schedule = value.get("schedule")
@@ -1244,71 +1456,20 @@ def validate_private_training_schedule(value: dict[str, Any]) -> None:
         raise ValueError("私聊明确约定校验需要恰好 2 名参与者")
     if not isinstance(messages, list) or not messages:
         raise ValueError("私聊明确约定校验需要有效消息")
-    if not isinstance(schedule, list) or len(schedule) != 1:
-        raise ValueError(
-            "私聊训练样本必须有且仅有 1 项明确未来约定，schedule 不能是空数组"
-        )
-
     green_name = re.split(r"[（(]", participants[0], maxsplit=1)[0].strip()
-    item = schedule[0]
-    if not isinstance(item, dict) or item.get("owner") != green_name:
-        raise ValueError(
-            "schedule.owner 必须是 participants[0]（右侧绿色气泡发送者）"
-        )
-
-    try:
-        scheduled_at = datetime.datetime.strptime(
-            f"{item['date']} {item['time']}", "%Y-%m-%d %H:%M"
-        )
-        latest_message_at = max(
-            datetime.datetime.strptime(message["time"], "%Y-%m-%d %H:%M")
-            for message in messages
-            if isinstance(message, dict)
-            and isinstance(message.get("time"), str)
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("无法核对私聊约定与消息时间") from error
-    if scheduled_at <= latest_message_at:
-        raise ValueError("schedule 必须是晚于聊天结束时间的未来约定")
-
-    green_text = " ".join(
-        message.get("text", "")
-        for message in messages
-        if isinstance(message, dict)
-        and message.get("speaker") == green_name
-        and isinstance(message.get("text"), str)
+    _validate_training_schedule_items(
+        schedule=schedule,
+        messages=messages,
+        green_name=green_name,
+        expected_count=expected_count,
+        prefix="私聊",
     )
-    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d").date()
-    resolved_dates = _green_resolved_dates(messages, green_name)
-    if schedule_date not in resolved_dates:
-        raise ValueError(
-            "绿色气泡必须直接写出可换算为最终日期的明确表达"
-            "（如 M月D日、明天或下周三），不能只靠白色气泡或有歧义的当天周几"
-        )
-    if not green_text_has_explicit_time(green_text, item["time"]):
-        raise ValueError(
-            "绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
-        )
-
-    compact_green_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", green_text)
-    if not _has_green_text_overlap(
-        item.get("task", ""),
-        compact_green_text,
-        stop_bigrams={"安排", "事情", "任务", "处理", "确认"},
-    ):
-        raise ValueError(
-            "绿色气泡必须直接说明 schedule.task 的具体动作，不能只回复‘好’或‘到时见’"
-        )
-    note_text = item.get("note", "")
-    if isinstance(note_text, str) and note_text.strip():
-        if not _has_green_text_overlap(note_text, compact_green_text):
-            raise ValueError(
-                "schedule.note 非空时必须在绿色气泡中直接提到，不得写入未表达的补充信息"
-            )
 
 
-def validate_group_training_schedule(value: dict[str, Any]) -> None:
-    """Require one future group agreement stated in green bubbles."""
+def validate_group_training_schedule(
+    value: dict[str, Any], *, expected_count: int = 1
+) -> None:
+    """Require expected_count future group agreements stated in green bubbles."""
     participants = value.get("participants")
     messages = value.get("messages")
     schedule = value.get("schedule")
@@ -1316,65 +1477,14 @@ def validate_group_training_schedule(value: dict[str, Any]) -> None:
         raise ValueError("群聊明确约定校验需要 3–5 名参与者")
     if not isinstance(messages, list) or not messages:
         raise ValueError("群聊明确约定校验需要有效消息")
-    if not isinstance(schedule, list) or len(schedule) != 1:
-        raise ValueError(
-            "群聊训练样本必须有且仅有 1 项明确未来约定，schedule 不能是空数组"
-        )
-
     green_name = re.split(r"[（(]", participants[0], maxsplit=1)[0].strip()
-    item = schedule[0]
-    if not isinstance(item, dict) or item.get("owner") != green_name:
-        raise ValueError(
-            "群聊 schedule.owner 必须是 participants[0]（右侧绿色气泡用户）"
-        )
-
-    try:
-        scheduled_at = datetime.datetime.strptime(
-            f"{item['date']} {item['time']}", "%Y-%m-%d %H:%M"
-        )
-        latest_message_at = max(
-            datetime.datetime.strptime(message["time"], "%Y-%m-%d %H:%M")
-            for message in messages
-            if isinstance(message, dict)
-            and isinstance(message.get("time"), str)
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("无法核对群聊约定与消息时间") from error
-    if scheduled_at <= latest_message_at:
-        raise ValueError("群聊 schedule 必须是晚于聊天结束时间的未来约定")
-
-    green_text = " ".join(
-        message.get("text", "")
-        for message in messages
-        if isinstance(message, dict)
-        and message.get("speaker") == green_name
-        and isinstance(message.get("text"), str)
+    _validate_training_schedule_items(
+        schedule=schedule,
+        messages=messages,
+        green_name=green_name,
+        expected_count=expected_count,
+        prefix="群聊",
     )
-    schedule_date = datetime.datetime.strptime(item["date"], "%Y-%m-%d").date()
-    resolved_dates = _green_resolved_dates(messages, green_name)
-    if schedule_date not in resolved_dates:
-        raise ValueError(
-            "群聊绿色气泡必须直接写出可换算为最终日期的明确表达"
-            "（如 M月D日、明天或下周三）"
-        )
-    if not green_text_has_explicit_time(green_text, item["time"]):
-        raise ValueError(
-            "群聊绿色气泡必须直接写出无歧义的具体钟点，可使用 HH:MM 或自然中文时间"
-        )
-
-    compact_green_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", green_text)
-    if not _has_green_text_overlap(
-        item.get("task", ""),
-        compact_green_text,
-        stop_bigrams={"安排", "事情", "任务", "处理", "确认"},
-    ):
-        raise ValueError("群聊绿色气泡必须直接说明 schedule.task 的具体动作")
-    note_text = item.get("note", "")
-    if isinstance(note_text, str) and note_text.strip():
-        if not _has_green_text_overlap(note_text, compact_green_text):
-            raise ValueError(
-                "群聊 schedule.note 非空时必须在绿色气泡中直接提到，不得写入未表达的补充信息"
-            )
 
 
 def validate_calendar_mentions(value: dict[str, Any]) -> None:
@@ -1845,6 +1955,7 @@ def generate_dataset(
     delay: float = 0.2,
     client: ChatCompletionClient | None = None,
     sequence_offset: int = 0,
+    mix: str | None = None,
 ) -> list[dict[str, Any]]:
     """Generate or resume a dataset, saving each accepted conversation.
 
@@ -1853,22 +1964,28 @@ def generate_dataset(
         count: Target total size, including rows already present in output.
         output: JSON array to resume from and replace after each accepted row.
         generator: Prompt-chain callback receiving a client, direction, and
-            one-based sequence number.
+            one-based sequence number (plus optional schedule_count).
         direction: Optional creative constraints for the prompt chain.
         delay: Seconds to wait between conversations and failed attempts.
         client: API client; defaults to a new DeepSeek client.
         sequence_offset: Offset added to sequence numbers passed to generator.
+        mix: Optional schedule-count distribution string such as
+            '1:0.55,0:0.20,2:0.20,3:0.05'.
 
     Returns:
         Existing validated rows followed by newly generated conversations.
 
     Raises:
-        ValueError: The target count or existing dataset is invalid.
+        ValueError: The target count, mix, or existing dataset is invalid.
         RuntimeError: A conversation exhausts its generation attempts. Earlier
             accepted rows remain saved for a later run.
     """
     if count < 1:
         raise ValueError("count 必须至少为 1")
+    parsed_mix = parse_schedule_mix(mix) if mix is not None else None
+    accepts_schedule_count = (
+        "schedule_count" in inspect.signature(generator).parameters
+    )
     api = client or ChatCompletionClient()
     output.parent.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
@@ -1880,7 +1997,7 @@ def generate_dataset(
         for item in loaded:
             validated = validate_conversation(item, chat_type)
             validate_calendar_mentions(validated)
-            validate_natural_dialogue(validated)
+            validate_natural_dialogue(validated, max_schedules=3)
             if chat_type == "group":
                 validate_closed_group_ending(validated)
             results.append(validated)
@@ -1962,9 +2079,20 @@ def generate_dataset(
                         "\n最近被本地校验拒绝的原因："
                         f"{compact_json(failure_notes[-3:])}。必须逐项避开，不能原样重试。"
                     )
-                result = generator(
-                    api, attempt_request, index + 1 + sequence_offset
-                )
+                sequence = index + 1 + sequence_offset
+                if parsed_mix is not None:
+                    target_k = choose_schedule_count(sequence, parsed_mix)
+                    if accepts_schedule_count:
+                        result = generator(
+                            api,
+                            attempt_request,
+                            sequence,
+                            schedule_count=target_k,  # type: ignore[call-arg]
+                        )
+                    else:
+                        result = generator(api, attempt_request, sequence)
+                else:
+                    result = generator(api, attempt_request, sequence)
                 validate_conversation_ids([*results, result])
                 topic = result.get("topic")
                 if not isinstance(topic, str) or not topic.strip():
@@ -2111,6 +2239,10 @@ def dataset_cli(
         default=0,
         help="临时分片的序号偏移；普通生成保持默认 0",
     )
+    parser.add_argument(
+        "--mix",
+        help="按日程数分配比例，例如 1:0.55,0:0.20,2:0.20,3:0.05；默认仅生成 1 项日程",
+    )
     args = parser.parse_args(argv)
     try:
         if args.list_models:
@@ -2119,6 +2251,8 @@ def dataset_cli(
             for model_id in list_cliproxy_models():
                 print(model_id)
             return 0
+        if args.mix is not None:
+            parse_schedule_mix(args.mix)
         client = build_generation_client(
             args.provider, model=args.model, base_url=args.base_url
         )
@@ -2131,6 +2265,7 @@ def dataset_cli(
             delay=args.delay,
             client=client,
             sequence_offset=args.sequence_offset,
+            mix=args.mix,
         )
     except (OSError, ValueError, RuntimeError) as error:
         print(f"错误：{error}", file=sys.stderr)

@@ -21,6 +21,7 @@ from typing import Any
 
 import annotation_cache
 import dataset_generation
+from conversation_identity import build_dataset_stats
 from conversation_identity import image_filename
 from conversation_identity import partition_by_eval_split
 from conversation_identity import prune_stale_images
@@ -365,6 +366,14 @@ def export_dataset(
             f"{dataset_name}_train": dataset_info_entry(train_file),
             f"{dataset_name}_eval": dataset_info_entry(eval_file),
         },
+    )
+    atomic_json_write(
+        output / "stats.json",
+        build_dataset_stats(
+            annotations,
+            train_count=len(train_records),
+            eval_count=len(eval_records),
+        ),
     )
     return len(train_records), len(eval_records)
 

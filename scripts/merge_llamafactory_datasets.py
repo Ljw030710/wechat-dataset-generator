@@ -10,6 +10,7 @@ import pathlib
 import shutil
 from typing import Any
 
+from conversation_identity import build_dataset_stats
 from conversation_identity import prune_stale_images
 from conversation_identity import split_hash
 
@@ -191,6 +192,14 @@ def merge_exports(
             f"{dataset_name}_train": dataset_info_entry(train_file),
             f"{dataset_name}_eval": dataset_info_entry(eval_file),
         },
+    )
+    atomic_json_write(
+        output_dir / "stats.json",
+        build_dataset_stats(
+            annotations,
+            train_count=len(train_with_sources),
+            eval_count=len(eval_with_sources),
+        ),
     )
     return len(train_with_sources), len(eval_with_sources), len(copied_names)
 

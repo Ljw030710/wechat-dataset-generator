@@ -115,3 +115,37 @@ def prune_stale_images(
             path.unlink()
             removed += 1
     return removed
+
+
+def build_dataset_stats(
+    annotations: dict[str, dict[str, Any]],
+    *,
+    train_count: int,
+    eval_count: int,
+) -> dict[str, Any]:
+    """Summarize split counts, schedule-count distribution, and note coverage."""
+    distribution: dict[str, int] = {"0": 0, "1": 0, "2": 0, "3": 0}
+    total_items = 0
+    non_empty_notes = 0
+    for label in annotations.values():
+        items = label.get("items", []) if isinstance(label, dict) else []
+        count_key = str(len(items))
+        distribution[count_key] = distribution.get(count_key, 0) + 1
+        for item in items:
+            total_items += 1
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("note"), str)
+                and item["note"].strip()
+            ):
+                non_empty_notes += 1
+    note_ratio = round(non_empty_notes / total_items, 4) if total_items else 0.0
+    return {
+        "total": len(annotations),
+        "train": train_count,
+        "eval": eval_count,
+        "schedule_count_distribution": distribution,
+        "total_schedule_items": total_items,
+        "non_empty_note_count": non_empty_notes,
+        "non_empty_note_ratio": note_ratio,
+    }

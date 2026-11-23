@@ -23,6 +23,7 @@ import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
 import merge_llamafactory_datasets as merge_datasets
 import wechat_screenshot
+from conversation_identity import build_dataset_stats
 from conversation_identity import partition_by_eval_split
 
 DATASET_NAME = "wechat_schedule_combined"
@@ -332,6 +333,14 @@ def build_dataset(
                 eval_file
             ),
         },
+    )
+    merge_datasets.atomic_json_write(
+        output_dir / "stats.json",
+        build_dataset_stats(
+            annotations,
+            train_count=len(train_ids),
+            eval_count=len(eval_ids),
+        ),
     )
     return len(train_ids), len(eval_ids), len(annotations)
 

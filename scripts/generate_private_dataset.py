@@ -10,23 +10,22 @@ PRIVATE_SCENE_FORMULA = "人物关系 + 当下缘由 + 双方状态 + 明确约�
 CONFIRMED_SCHEDULE_KEYS = ("owner", "task", "date", "time", "note")
 
 
-def private_schedule_brief_contract(
-    brief: dict, participant_names: list[str]
+def _validate_confirmed_item(
+    item: object, participant_names: list[str], label: str
 ) -> dict:
-    """Lock one extraction-ready agreement before later prompt-chain stages."""
-    item = brief.get("confirmed_schedule")
+    """Validate one confirmed_schedule object inside a private brief."""
     if (
         not isinstance(item, dict)
         or tuple(item.keys()) != CONFIRMED_SCHEDULE_KEYS
     ):
         raise ValueError(
-            f"私聊蓝图 confirmed_schedule 字段及顺序必须为 {CONFIRMED_SCHEDULE_KEYS}"
+            f"私聊蓝图 {label} 字段及顺序必须为 {CONFIRMED_SCHEDULE_KEYS}"
         )
     for key in ("owner", "task", "date", "time"):
         if not isinstance(item.get(key), str) or not item[key].strip():
-            raise ValueError(f"私聊蓝图 confirmed_schedule.{key} 不能为空")
+            raise ValueError(f"私聊蓝图 {label}.{key} 不能为空")
     if not isinstance(item.get("note"), str):
-        raise ValueError("私聊蓝图 confirmed_schedule.note 必须是字符串")
+        raise ValueError(f"私聊蓝图 {label}.note 必须是字符串")
     if item["owner"] != participant_names[0]:
         raise ValueError(
             "私聊蓝图的明确约定必须由 participants[0]（绿色气泡）负责"
@@ -41,6 +40,51 @@ def private_schedule_brief_contract(
     return item
 
 
+def private_schedule_brief_contract(
+    brief: dict,
+    participant_names: list[str],
+    *,
+    expected_count: int = 1,
+) -> dict | list[dict]:
+    """Lock 0–3 extraction-ready agreements before later prompt-chain stages."""
+    if expected_count not in (0, 1, 2, 3):
+        raise ValueError(f"schedule_count 必须是 0–3，当前为 {expected_count}")
+    raw = brief.get("confirmed_schedule")
+    if expected_count == 0:
+        if raw != []:
+            raise ValueError(
+                "无日程私聊蓝图的 confirmed_schedule 必须为空数组 []"
+            )
+        return []
+    if expected_count == 1:
+        if isinstance(raw, list) and len(raw) == 1:
+            return _validate_confirmed_item(
+                raw[0], participant_names, "confirmed_schedule[0]"
+            )
+        return _validate_confirmed_item(
+            raw, participant_names, "confirmed_schedule"
+        )
+    if not isinstance(raw, list) or len(raw) != expected_count:
+        raise ValueError(
+            f"多日程私聊蓝图的 confirmed_schedule 必须是长度为 {expected_count} 的数组"
+        )
+    items: list[dict] = []
+    seen_slots: set[tuple[str, str]] = set()
+    for index, entry in enumerate(raw):
+        validated = _validate_confirmed_item(
+            entry, participant_names, f"confirmed_schedule[{index}]"
+        )
+        slot = (validated["date"], validated["time"])
+        if slot in seen_slots:
+            raise ValueError(
+                "私聊蓝图多日程各项的日期和时间不能完全相同："
+                f"{validated['date']} {validated['time']}"
+            )
+        seen_slots.add(slot)
+        items.append(validated)
+    return items
+
+
 def generate_private_one(
     client: dataset_generation.ChatCompletionClient,
     direction: str,
@@ -48,8 +92,11 @@ def generate_private_one(
     *,
     reference_date: datetime.date | None = None,
     date_style: date_expressions.DateStyle | None = None,
+    schedule_count: int = 1,
 ) -> dict:
     """Four-link private chain: brief -> beat plan -> draft -> review."""
+    if schedule_count not in (0, 1, 2, 3):
+        raise ValueError(f"schedule_count 必须是 0–3，当前为 {schedule_count}")
     message_count = 10 + (sequence - 1) % 3
     generation_date = (
         reference_date or dataset_generation.sample_reference_date()
@@ -58,6 +105,80 @@ def generate_private_one(
         sequence
     )
     date_style_hint = date_expressions.date_style_instruction(chosen_date_style)
+
+    if schedule_count == 0:
+        neg_label, neg_desc = dataset_generation.negative_scenario_guidance(
+            sequence
+        )
+        brief_schedule_rules = (
+            f"7. 本条是无日程负样本，场景类型限定为【{neg_label}】：{neg_desc}\n"
+            "   聊天结束时不得留下由 participants[0]（绿色气泡）确认且日期与具体钟点均已敲定的有效未来日程。\n"
+            f"8. participants[0] 是截图右侧绿色气泡发送者。今天是 {generation_date}，聊天发生在该日期；\n"
+            "   confirmed_schedule 必须为空数组 []。"
+        )
+        beat_schedule_rule = (
+            f"本条是无日程负样本（{neg_label}）：{neg_desc}\n"
+            "请确保聊天结束时没有任何由 participants[0] 明确确认且日期、钟点齐全的未来日程；"
+            "ending_state 明确说明为何不进入绿色方日历。"
+        )
+        draft_schedule_rule = (
+            "媒介提示只能作为 text 的简短前缀。本条是无日程负样本，schedule 必须为空数组 []；\n"
+            f"保持【{neg_label}】场景（{neg_desc}），不得让绿色方顺口敲定新的具体日期和钟点。"
+        )
+        review_schedule_rule = (
+            f"本条是无日程负样本（{neg_label}）：schedule 必须为空数组 []。"
+            "逐条核查绿色气泡，确保没有遗漏任何由绿色方确认且日期、钟点明确的未来约定。"
+        )
+    elif schedule_count == 1:
+        brief_schedule_rules = (
+            "7. 本条不能只是聊家常、回忆往事、分享感受或处理已经结束的即时小事；聊天结束时必须留下\n"
+            "   恰好一个双方已经说定、未来仍需执行的具体约定。约定不必总是见面或改期，但必须能明确回答\n"
+            "   “谁、做什么、哪天、几点”，task 禁止写成“处理事情”“保持联系”等空泛表述。\n"
+            "8. participants[0] 是截图右侧绿色气泡发送者，也是约定的 owner。confirmed_schedule 字段固定为\n"
+            "   owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，\n"
+            f"   time 为 HH:MM；note 只放地点、携带物或条件，没有则写空字符串。今天是 {generation_date}，\n"
+            "   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。"
+        )
+        beat_schedule_rule = (
+            "必须为 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担 confirmed_schedule.task，\n"
+            "并由其绿色气泡按以下要求明确说出 confirmed_schedule.date 对应的日期和自然但无歧义的钟点：\n"
+            f"{date_style_hint}"
+        )
+        draft_schedule_rule = (
+            "媒介提示只能作为 text 的简短前缀。本条 schedule 必须恰好 1 项，沿用 confirmed_schedule 的\n"
+            'date, owner, task, time, note，不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。\n'
+            f"participants[0] 的绿色气泡必须亲自确认该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；"
+        )
+        review_schedule_rule = (
+            "本条是明确约定抽取训练样本：schedule 必须恰好 1 项，并与 confirmed_schedule 的 date、owner、time 一致；\n"
+            "task 仅保留最终正文能支持的核心活动与细节；owner 必须是 participants[0]。逐条确认绿色气泡中能直接读到最终任务、"
+            f"无歧义的约定日期（{date_style_hint}）和自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，也不能使用“时间不变”“还是老地方”等模糊代称。"
+        )
+    else:
+        brief_schedule_rules = (
+            f"7. 本条是多日程样本：聊天结束时必须自然形成恰好 {schedule_count} 项双方已经说定、未来仍需执行的具体约定，\n"
+            "   各项属于同一生活情境的不同步骤或关联安排，且每项的日期和时间不能完全相同。\n"
+            f"8. participants[0] 是截图右侧绿色气泡发送者，也是全部 {schedule_count} 项约定的 owner。confirmed_schedule 必须是长度为 {schedule_count} 的数组，\n"
+            "   每项字段固定为 owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，\n"
+            f"   time 为 HH:MM；note 只放地点、携带物或条件，没有则写空字符串。今天是 {generation_date}，\n"
+            "   聊天发生在该日期，每项约定都必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。"
+        )
+        beat_schedule_rule = (
+            f"本条包含 {schedule_count} 项约定，必须为 participants[0] 安排足够且分散的绿色消息节拍：\n"
+            "每一项都由绿色气泡分别说清任务动作、无歧义日期和具体钟点，不得只靠白色气泡提供：\n"
+            f"{date_style_hint}"
+        )
+        draft_schedule_rule = (
+            f"媒介提示只能作为 text 的简短前缀。本条 schedule 必须恰好 {schedule_count} 项，依次沿用 confirmed_schedule 各元素的\n"
+            'date, owner, task, time, note，各项日期与时间不得完全相同；note 只放绿色气泡中实际提到的内容，没有则写 ""。\n'
+            f"participants[0] 的绿色气泡必须分别说清每一项的任务、日期和自然但无歧义的钟点（{date_style_hint}）；"
+        )
+        review_schedule_rule = (
+            f"本条是多日程训练样本：schedule 必须恰好 {schedule_count} 项，与 confirmed_schedule 各元素的 date、owner、time 一致，\n"
+            "各项日期与时间不得完全相同，owner 均必须是 participants[0]；逐项确认绿色气泡都能直接读到对应任务、"
+            f"无歧义日期（{date_style_hint}）和自然但无歧义的钟点。"
+        )
+
     brief = client.complete(
         "你是微信私聊场景策划。你只设计故事蓝图，不写对话，只输出合法 JSON。",
         f"""本次开放创作要求：{direction}
@@ -86,13 +207,7 @@ def generate_private_one(
 	   吃饭、天气、宠物等无关细节来伪装生活感。
 6. 只有服务评价或证言场景才说明是“模拟案例”；普通生活场景的 topic 和消息中不要出现
    “模拟案例”。
-7. 本条不能只是聊家常、回忆往事、分享感受或处理已经结束的即时小事；聊天结束时必须留下
-   恰好一个双方已经说定、未来仍需执行的具体约定。约定不必总是见面或改期，但必须能明确回答
-   “谁、做什么、哪天、几点”，task 禁止写成“处理事情”“保持联系”等空泛表述。
-8. participants[0] 是截图右侧绿色气泡发送者，也是约定的 owner。confirmed_schedule 字段固定为
-   owner, task, date, time, note；owner 必须逐字使用 participants[0].name；date 为 YYYY-MM-DD，
-   time 为 HH:MM；note 只放地点、携带物或条件，没有则写空字符串。今天是 {generation_date}，
-   聊天发生在该日期，约定必须晚于聊天发生时间（跨年日期需使用正确的次年年份）。
+{brief_schedule_rules}
 9. 日期、星期和 confirmed_schedule 必须符合真实公历；不确定星期时只写日期，不要猜“周几”。
 10. {date_style_hint}
 
@@ -101,7 +216,9 @@ confirmed_schedule, safety_note。""",
         temperature=1.0,
     )
     brief_names, _ = dataset_generation.private_brief_contract(brief)
-    confirmed_schedule = private_schedule_brief_contract(brief, brief_names)
+    confirmed_schedule = private_schedule_brief_contract(
+        brief, brief_names, expected_count=schedule_count
+    )
     brief_focus = dataset_generation.compact_json(
         {key: brief.get(key) for key in ("purpose", "event")}
     )
@@ -128,9 +245,7 @@ confirmed_schedule, safety_note。""",
 		其余消息要带足上下文，不能把整段规划成一句一顿的电报体。
 不是每条消息都要增加新事实，不要让双方像客服一样逐项确认。minor_turn 可以很轻，也可以写
 “无明显波折”；ending_state 只记录结束时事实，最后一条不必完整复述结论。
-必须为 participants[0] 安排足够的绿色消息节拍：至少一个 beat 明确承担 confirmed_schedule.task，
-并由其绿色气泡按以下要求明确说出 confirmed_schedule.date 对应的日期和自然但无歧义的钟点：
-{date_style_hint}
+{beat_schedule_rule}
 消息里优先规划“晚上七点半”“下午3点”这类口语；不要把“M月D日HH:MM”拼成日历字段。
 日期、时间和任务可自然分布在相邻两条绿色消息中，但不能只由 participants[1] 的白色消息提供，
 也不能只写“还是那个时间”“到时见”等需要猜测的表达。任务用当事人会说的短动作，不照抄
@@ -181,13 +296,11 @@ schedule 不得再次使用旧安排。
 	不必写“最终确定”“那就这么安排”式总结。
 	不要把 schedule.task 当台词照抄。前文已经说清对象时，绿色方只需像真人一样说“我去拿”“我给你送过去”
 	或“我上线陪你弄”；不要生硬复述长任务名。日期与时间写成自然语序，例如“8月25日晚上七点半
-	我给你打视频”，禁止“8月25日19:30陪你测试设备”这种标签式句子。整段最多明确说一次最终日期和钟点。
+	我给你打视频”，禁止“8月25日19:30陪你测试设备”这种标签式句子。
 participants 使用 2–3 个汉字的正式中文姓名；所有 speaker 和 schedule.owner 必须逐字复制该姓名，
 不能改用昵称、称谓、简称或代号。
-	媒介提示只能作为 text 的简短前缀。本条 schedule 必须恰好 1 项，沿用 confirmed_schedule 的
-date, owner, task, time, note，不得改成空数组；note 只放绿色气泡中实际提到的地点、携带物或条件，没有则写 ""。
-	participants[0] 的绿色气泡必须亲自确认该任务，并按以下风格清楚说出日期和自然但无歧义的钟点（{date_style_hint}）；可以拆成
-相邻两条绿色消息以保持自然，但不能依赖白色气泡单独提供日期、时间或事项。note 非空时必须在
+	{draft_schedule_rule}
+可以拆成相邻两条绿色消息以保持自然，但不能依赖白色气泡单独提供日期、时间或事项。note 非空时必须在
 绿色气泡中自然说出。旧方案被替代后，绿色方必须重新说清最终日期和时间，避免歧义。
 	message_form 为 plain_text 时只输出对话正文，严禁添加“[文字]”或“[文本]”；只有规划中唯一的
 媒体 beat 才能保留对应提示。
@@ -219,12 +332,9 @@ date, owner, task, time, note，不得改成空数组；note 只放绿色气泡�
 speaker 和 schedule.owner 与 participants 姓名逐字一致。严格修正人数、长度、字段和时间。
 不得增加、删除或合并消息，messages 必须保持恰好 {message_count} 条；日期必须是真实公历日期。
 	删除所有“[文字]”“[文本]”技术标记。
-		本条是明确约定抽取训练样本：schedule 必须恰好 1 项，并与 confirmed_schedule 的 date、owner、time 一致；
-	task 仅保留最终正文能支持的核心活动与细节；owner 必须是 participants[0]。逐条确认绿色气泡中能直接读到最终任务、无歧义的约定日期（{date_style_hint}）和
-	自然但无歧义的钟点，不能让白色气泡成为唯一信息来源，也不能使用“时间不变”“还是老地方”等模糊代称。
+	{review_schedule_rule}
 	如果出现“M月D日HH:MM + 完整任务标题”的日历记录式台词，改成“8月25日晚上七点半我过去”
-	这类真实语序；schedule.time 仍保持 HH:MM。绿色方不得重复前文已经清楚的长任务名称，整段最终日期
-	和钟点只明确说一次。若最后一条只是“到时见、稳了、记下了、收到”，改成承接具体上下文的反应，
+	这类真实语序；schedule.time 仍保持 HH:MM。绿色方不得重复前文已经清楚的长任务名称。若最后一条只是“到时见、稳了、记下了、收到”，改成承接具体上下文的反应，
 	或让对话自然停在一条具体提醒上。
 	note 非空时只保留蓝图已有且绿色气泡明确说出的地点、携带物或条件，写入 schedule.note，禁止质检阶段编造；正文未提到时改为空字符串 ""。
 逐条检查 text 不超过 24 个字符；超长时改写成意思完整的自然短句，禁止截断词语。
@@ -237,7 +347,11 @@ speaker 和 schedule.owner 与 participants 姓名逐字一致。严格修正人
         f"conv_private_{datetime.datetime.now():%Y%m%d_%H%M%S}_{sequence:04d}"
     )
     return dataset_generation.validate_with_repair(
-        client, reviewed, "private", private_plan=locked_plan
+        client,
+        reviewed,
+        "private",
+        private_plan=locked_plan,
+        expected_schedule_count=schedule_count,
     )
 
 
