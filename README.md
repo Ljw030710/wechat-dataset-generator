@@ -41,11 +41,11 @@
 <div align="center">
   <table align="center">
     <tr>
-      <th align="center">私聊 · 约定取画册</th>
+      <th align="center">私聊 · 约定取回画册</th>
       <th align="center">群聊 · 准备读书会海报</th>
     </tr>
     <tr>
-      <td align="center"><img src="docs/images/private_demo.png" width="280" alt="AI 辅助编写的虚构私聊：约定去书店取画册"></td>
+      <td align="center"><img src="docs/images/private_demo.png" width="280" alt="AI 辅助编写的虚构私聊：约定在书店门口碰面取回画册"></td>
       <td align="center"><img src="docs/images/group_demo.png" width="280" alt="AI 辅助编写的虚构群聊：约定去书店贴海报"></td>
     </tr>
   </table>
@@ -58,7 +58,7 @@
 {
   "items": [
     {
-      "title": "去书店取画册",
+      "title": "在书店门口碰面取回画册",
       "date": "2026-09-21",
       "time": "15:00",
       "note": ""
@@ -201,7 +201,7 @@ uv run pytest -q
 
 ## 许可
 
-代码、文档及 `examples/` 中的虚构演示采用 [MIT 许可证](LICENSE)，使用与分发时请保留版权及许可声明。
+代码、文档文字及 `examples/` 中的虚构演示采用 [MIT 许可证](LICENSE)，使用与分发时请保留版权及许可声明。`assets/` 中的图片及含有它们的预览图（`docs/images/`）除外，来源与授权说明见 [assets/README.md](assets/README.md)。
 
 独立开发项目，与腾讯或微信无隶属、授权或背书关系。
 第三方依赖与模型服务适用各自的许可或服务条款。

@@ -41,24 +41,24 @@ This repository includes the tools and two fictional examples; the author's work
 <div align="center">
   <table align="center">
     <tr>
-      <th align="center">Private chat · Picking up an art book</th>
+      <th align="center">Private chat · Meeting to get an art book back</th>
       <th align="center">Group chat · Preparing a book club poster</th>
     </tr>
     <tr>
-      <td align="center"><img src="docs/images/private_demo.png" width="280" alt="Fictional private chat arranging an art book pickup at a bookstore"></td>
+      <td align="center"><img src="docs/images/private_demo.png" width="280" alt="Fictional private chat arranging to meet at a bookstore entrance to get an art book back"></td>
       <td align="center"><img src="docs/images/group_demo.png" width="280" alt="Fictional group chat arranging to put up a poster at a bookstore"></td>
     </tr>
   </table>
   <p>Rendered with Createdate. Both conversations are <strong>fictional and written with AI assistance</strong>.</p>
 </div>
 
-The private chat on the left has this target label. The title means “pick up the art book at the bookstore”; labels remain in Chinese:
+The private chat on the left has this target label. The title means “meet at the bookstore entrance to get the art book back”; labels remain in Chinese:
 
 ```json
 {
   "items": [
     {
-      "title": "去书店取画册",
+      "title": "在书店门口碰面取回画册",
       "date": "2026-09-21",
       "time": "15:00",
       "note": ""
@@ -208,7 +208,7 @@ uv run pytest -q
 
 ## License
 
-Code, documentation, and fictional examples in `examples/` are available under the [MIT License](LICENSE).
+Code, documentation text, and fictional examples in `examples/` are available under the [MIT License](LICENSE), excluding images in `assets/` and preview screenshots in `docs/images/` that include them (see [assets/README.md](assets/README.md)).
 Retain the copyright and license notice when using or redistributing them.
 
 This is an independent project with no affiliation with or endorsement by Tencent or WeChat.

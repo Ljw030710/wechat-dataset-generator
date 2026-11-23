@@ -91,14 +91,14 @@ output/pipeline/private/
 - `--provider`、`--model`、`--base-url` 与单步命令一致；`--direction` 指定生成方向。
 - `--font` 指定中文字体，`--width` 指定截图宽度；绿色气泡固定对应 `participants[0]`，与导出标签保持一致。
 - 默认 `--label-mode schedule` 从源日程本地提取标签；`teacher` 会额外使用所选模型标注。
-- 默认 `--eval-ratio 0.1`；只有 1 条样本时进入验证集，训练集为空。可用 `--eval-ratio 0` 全部放入训练集，正式训练仍需足够样本。
+- 默认 `--eval-ratio 0.1`；按 `conversation_id` 与 `seed` 哈希决定训练/验证归属，扩充样本时已有数据不会在训练集与验证集之间迁移。当 `eval_ratio > 0` 且没有任何样本落入阈值内时（例如只有 1 条演示样本），会将哈希值最小的 1 条放入验证集。可用 `--eval-ratio 0` 全部放入训练集，正式训练仍需足够样本。
 
 新生成的私聊和群聊会额外进行一次标签证据核验，只依据聊天正文检查标签并引用原话。无须增加参数；顺利生成一条需五次模型请求，修复与重试会增加请求数。
 核验是模型辅助检查，仍需人工抽检；已有会话续跑、`--source` 和 `schedule` 导出不会自动追溯核验旧数据。
 
 程序先检查字体和素材，再执行生成。任何阶段失败都会停止后续步骤，已完成的文件保留。
 修正问题后使用相同目录和命令重跑，会复用已保存的会话，重新渲染并导出；更换创作方向或模型后希望重新生成时，请使用新的输出目录。
-结果目录应专用于一次数据批次，减少数量或移除会话时不会自动删除此前留下的图片。
+结果目录应专用于一次数据批次。重新导出时会自动清理 `llamafactory/images/` 中已不在当前源数据内的过期 PNG，并保留 `annotations_*.json` 与 `teacher_cache.json` 缓存；中间渲染目录 `images/` 中的旧图片不会自动删除。
 已有生成、渲染、导出命令仍可单独使用，详见后续章节。
 
 ## API Key 配置
@@ -388,5 +388,5 @@ uv run python scripts/export_llamafactory_dataset.py \
 
 `schedule` 模式完全在本地运行：只保留 `schedule.owner == participants[0]` 的事项，`note` 为空。
 如需让标注模型阅读绿色气泡文本并补充 note，可使用
-`--label-mode teacher`。`llamafactory_data/` 会包含复制后的图片、90/10 划分的训练/验证 JSON、
-可断点续跑的标注文件，以及可直接放在 LLaMA-Factory `dataset_dir` 中使用的 `dataset_info.json`。
+`--label-mode teacher`。`llamafactory_data/` 会包含复制后的图片（重跑时自动清理过期 PNG）、按 `conversation_id` 哈希稳定划分的训练/验证 JSON、
+可断点续跑的标注缓存，以及可直接放在 LLaMA-Factory `dataset_dir` 中使用的 `dataset_info.json`。
