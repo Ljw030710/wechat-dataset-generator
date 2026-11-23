@@ -16,6 +16,7 @@ __pycache__/
 /archive/
 /llamafactory_*/
 /work/
+/local_token_stats/
 
 # Local publishing notes, design reference, and macOS metadata.
 /docs/publishing.md
