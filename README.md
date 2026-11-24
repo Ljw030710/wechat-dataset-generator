@@ -92,6 +92,7 @@ uv run python scripts/run_pipeline.py private \
 | `output/demo/images/private_demo.png` | 私聊截图 |
 | `output/demo/llamafactory/images/` | 导出数据包中的配套图片 |
 | `output/demo/llamafactory/*_train.json`、`*_eval.json` | 训练与验证样本 |
+| `output/demo/llamafactory/stats.json` | 日程数分布与非空 `note` 统计 |
 | `output/demo/llamafactory/dataset_info.json` | LLaMA-Factory 字段映射与数据集注册信息 |
 
 **不需要 API Key 或模型服务。** 首次安装依赖需要联网。
@@ -179,7 +180,7 @@ uv run python scripts/run_pipeline.py private \
 
 ## 数据与使用范围
 
-- **抽取目标**：默认以 `participants[0]` 为右侧绿色气泡发送者，新生成数据要求此人明确参与一项未来约定。“未来”相对于对话时间。
+- **抽取目标**：默认以 `participants[0]` 为右侧绿色气泡发送者，只抽取此人明确参与或确认的未来约定。“未来”相对于对话时间。
 - **任务范围**：默认生成单条明确日程；通过 `--mix "1:0.55,0:0.20,2:0.20,3:0.05"` 可按比例混合生成无日程负样本（`{"items":[]}`）与 2–3 项多日程样本，支持具体月日、相对日期（明天/后天）和星期表达，导出时在提示词中自动注入截图参考日期并生成 `stats.json`。
 - **格式与效果**：导出使用 LLaMA-Factory 的 ShareGPT 多模态格式；格式兼容不代表已经验证训练效果，项目尚无真实场景效果基准。
 - **本地数据**：`data/`、`output/`、`archive/`、`llamafactory_*/` 和 `work/` 已在 `.gitignore` 中排除，不随源码发布。

@@ -52,7 +52,7 @@ This repository includes the tools and two fictional examples; the author's work
   <p>Rendered with Createdate. Both conversations are <strong>fictional and written with AI assistance</strong>.</p>
 </div>
 
-The private chat on the left has this target label. The title means “pick up the art book back” with note “bookstore entrance”; labels remain in Chinese:
+The private chat on the left has this target label. The title means “get the art book back” with note “bookstore entrance”; labels remain in Chinese:
 
 ```json
 {
@@ -90,6 +90,7 @@ uv run python scripts/run_pipeline.py private \
 | `output/demo/images/private_demo.png` | Rendered private chat |
 | `output/demo/llamafactory/images/` | Images bundled with the exported dataset |
 | `output/demo/llamafactory/*_train.json`, `*_eval.json` | Training and evaluation records |
+| `output/demo/llamafactory/stats.json` | Schedule-count distribution and non-empty `note` coverage |
 | `output/demo/llamafactory/dataset_info.json` | LLaMA-Factory field mappings and dataset registration |
 
 **No API key or model service is needed for this example.** Installing dependencies for the first time requires internet access.
@@ -188,7 +189,7 @@ See the [architecture document (Chinese)](docs/architecture.md) for implementati
 
 ## Scope and Limitations
 
-- **Extraction target:** The first participant, `participants[0]`, is the default sender of the right-side green bubbles. New samples require this person to explicitly participate in one future agreement, relative to the conversation time.
+- **Extraction target:** The first participant, `participants[0]`, is the default sender of the right-side green bubbles. Only future agreements explicitly confirmed or accepted by this person are extracted, relative to the conversation time.
 - **Task coverage:** Single-item generation is the default; pass `--mix "1:0.55,0:0.20,2:0.20,3:0.05"` to mix no-event negative samples (`{"items":[]}`) and 2–3-item schedules. Generation samples multi-year reference dates, supports explicit/relative/weekday dates and `note` fields, injects the screenshot reference date into exported SFT prompts, and writes `stats.json`.
 - **Format versus performance:** Exports use LLaMA-Factory's multimodal ShareGPT format. Training performance and real-world accuracy have not been benchmarked; training must be configured separately in LLaMA-Factory.
 - **Review:** Model-based evidence checks can make mistakes. Existing data reused on resume or through `--source`, and local `schedule` exports, do not automatically undergo a new model audit. Review synthetic conversations and labels, and add negative examples and independent evaluation data as appropriate.
