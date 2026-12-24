@@ -93,7 +93,7 @@ output/pipeline/private/
 - `--provider`、`--model`、`--base-url` 与单步命令一致；`--direction` 指定生成方向。
 - `--font` 指定中文字体，`--width` 指定截图宽度；绿色气泡固定对应 `participants[0]`，与导出标签保持一致。
 - 默认 `--label-mode schedule` 从源日程本地提取标签；`teacher` 会额外使用所选模型标注。
-- 默认 `--eval-ratio 0.1`；按 `conversation_id` 与 `seed` 哈希决定训练/验证归属，扩充样本时已有数据不会在训练集与验证集之间迁移。当 `eval_ratio > 0` 且没有任何样本落入阈值内时（例如只有 1 条演示样本），会将哈希值最小的 1 条放入验证集。可用 `--eval-ratio 0` 全部放入训练集，正式训练仍需足够样本。
+- 默认 `--eval-ratio 0.1`。同一对话的不同导入时刻成组划分，验证比例大于零时至少分配一整组。`--eval-ratio 0` 可全部放入训练集。
 
 新生成的私聊和群聊会额外进行一次标签证据核验，仅依据聊天正文与消息日期（不含具体发送时刻）核对标签原话引用（`k=0` 执行反向核验，`k≥2` 逐项核验）。无须增加参数；顺利生成一条需五次模型请求，修复与重试会增加请求数。
 核验是模型辅助检查，仍需人工抽检；已有会话续跑、`--source` 和 `schedule` 导出不会自动追溯核验旧数据。
@@ -388,7 +388,35 @@ uv run python scripts/export_llamafactory_dataset.py \
 }
 ```
 
-`schedule` 模式完全在本地运行：只保留 `schedule.owner == participants[0]` 的事项，透传源数据中的 `note`（缺失时为 `""`），并在导出的用户提示词开头自动注入 `截图对应的当前日期是 YYYY-MM-DD。`（取该会话最后一条消息的日期）。
+`schedule` 模式在本地筛选首位参与者的有效事项。按每条消息的日期理解相对时间，按导入时刻过滤过期项。可用 [双时间锚点](#双时间锚点) 的离线示例检查输出。
 如需让标注模型阅读绿色气泡文本并生成/补充标注，可使用
-`--label-mode teacher`。`llamafactory_data/` 会包含复制后的图片（重跑时自动清理过期 PNG）、按 `conversation_id` 哈希稳定划分的训练/验证 JSON、
+`--label-mode teacher`。`llamafactory_data/` 会包含复制后的图片、按聊天内容分组的训练与验证 JSON、
 可断点续跑的标注缓存、`stats.json`（记录各 `k` 值分布与 `note` 覆盖率），以及可直接放在 LLaMA-Factory `dataset_dir` 中使用的 `dataset_info.json`。
+
+## 双时间锚点
+
+“明天”相对于说这句话的日期。判断约定是否过期时使用本次导入时间。截图顶部的钟只反映拍摄时间。按以下方式使用离线虚构样例，原图与原始消息均保留。
+
+~~~bash
+uv run python scripts/run_pipeline.py private --source examples/time_private.json -o output/time_check/private
+uv run python scripts/run_pipeline.py group --source examples/time_group.json -o output/time_check/group
+uv run python scripts/merge_llamafactory_datasets.py --private output/time_check/private/llamafactory --group output/time_check/group/llamafactory --output output/time_check/combined
+~~~
+
+源会话保留聊天结束时的 `schedule`。请先合并改期，移除取消和已完成事项。历史数据重新导入时，本地模式依靠这些已标注的候选，无需重新请求语言模型。`llamafactory/annotations_schedule.json` 是本次导入对应的最终答案。约定已过期时，答案可能为 `{"items":[]}`，原候选留在 `past_due_review.json`，便于人工判断。当前只按本人发言中的时间表达作一致性校验，不自动推断复杂对话中的取消对象。
+
+| 字段 | 用法 |
+|---|---|
+| `messages[].time` | 当地发言时间，格式为 `YYYY-MM-DD HH:MM`。相对日跟随原消息，不能用最后一条消息替代 |
+| `conversation_anchor_datetime` | 由最后消息派生的会话参考时间，跨午夜时仍须看各条日期。无法确认时为 `null` |
+| `captured_at` | 拍摄时间，默认取最后消息时间。相同图片晚些导入不改变顶栏时钟 |
+| `imported_at` | 本条样本的模拟当前时刻，缺省为拍摄时间 |
+| `timezone` | IANA 时区名，缺省 `Asia/Shanghai`。两个时刻须用带偏移量的 ISO 8601 格式 |
+| `anchor_reliable` / `anchor_source` | 日期不可靠时填 `false` 和 `import_fallback`。隐藏日期分隔符与训练输入的拍摄日期，无法确定的日期时间用 `null`，原话存入备注 |
+
+要求最后发言不晚于拍摄，拍摄不晚于导入。明确的时刻早于导入时才判过期，恰好相等仍保留。只有日期时保留至该日结束。明确承诺但未指定日期时，`schedule` 中的 `date` 与 `time` 可同时为 `null`。同一条包含多个无法换算的时间时，应逐项在源 `note` 中保留原话。
+
+- 新生成默认用 `--time-mode mixed`，由消息内容与 `--seed` 决定模拟延迟，不依赖机器当前时间和答案。拍摄相对会话结束延后 0–4 分钟。导入相对拍摄随机延后 0–14 分钟、1–24 小时、1–2 天或 2–5 天，四档近似权重为 65%、20%、10%、5%。`--time-mode immediate` 可模拟直接导入。
+- `--source` 默认保留已有时刻。无元数据的旧会话按即时导入兼容，仍导出时间信息。可给历史输入指定 `--time-mode mixed`，已有显式时间保持不变。用 `--imported-at 2026-09-21T16:00:00+08:00` 覆盖导入时间，另可给出 `--captured-at`。复现实验请使用新输出目录。
+- SFT 的 user 消息带图和时间信息，assistant 只返回 `items`。`time_context.json` 保存来源与分组。带新时间的源会话必须与重新渲染的图片对应，换图或改拍摄时间后要重渲染。改导入时间可复用原图。
+- 已有合并集如要保持旧分区，可用 `scripts/rebuild_time_dataset.py --review <待复核.jsonl> -o <新目录>`。要求每行有 `id`，原始 `data/private_dataset.json` 和 `data/group_dataset.json` 包含所有未隔离的会话。额外的 `clock_pairs_train.jsonl`、`clock_pairs_eval.jsonl` 每相邻两行引用同一张图，先于和晚于约定导入，各自只在原分区使用。它们没有登记进默认训练集。

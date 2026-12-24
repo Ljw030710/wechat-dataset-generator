@@ -36,23 +36,31 @@ def partition_by_eval_split(
     eval_ratio: float,
     *,
     seed: int = 42,
+    groups: dict[str, str] | None = None,
 ) -> tuple[list[T], list[T]]:
     """Partition keyed items into stable train and evaluation lists.
 
-    Ordering within each split depends only on each item's ID and seed, so
-    growing a dataset never moves existing items between splits. When
-    ``eval_ratio > 0`` and no item hashes below the threshold, the item with
-    the smallest hash score is placed in evaluation to keep a non-empty split.
+    Use the shared conversation key for paired imports. If the threshold
+    leaves evaluation empty, take the entire lowest-scoring group together.
     """
     if not 0 <= eval_ratio < 1:
         raise ValueError("eval_ratio 必须在 [0, 1) 范围内")
     scored = sorted(
-        (split_hash(item_id, seed), item_id, item) for item_id, item in items
+        (
+            split_hash(groups[item_id] if groups else item_id, seed),
+            item_id,
+            item,
+        )
+        for item_id, item in items
     )
     eval_entries = [entry for entry in scored if entry[0] < eval_ratio]
     train_entries = [entry for entry in scored if entry[0] >= eval_ratio]
     if eval_ratio > 0 and not eval_entries and train_entries:
-        eval_entries.append(train_entries.pop(0))
+        smallest = train_entries[0][0]
+        eval_entries = [
+            entry for entry in train_entries if entry[0] == smallest
+        ]
+        train_entries = train_entries[len(eval_entries) :]
     return (
         [entry[2] for entry in train_entries],
         [entry[2] for entry in eval_entries],

@@ -10,6 +10,7 @@ import pathlib
 import shutil
 from typing import Any
 
+import time_anchors
 from conversation_identity import build_dataset_stats
 from conversation_identity import prune_stale_images
 from conversation_identity import split_hash
@@ -80,6 +81,42 @@ def dataset_info_entry(file_name: str) -> dict[str, Any]:
     }
 
 
+def load_time_context(
+    directory: pathlib.Path,
+    identities: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Read available anchor metadata without inventing dates for legacy rows."""
+    path = directory / "time_context.json"
+    if not path.is_file():
+        return {}
+    contexts = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(contexts, dict) or not contexts.keys() <= identities:
+        raise ValueError(f"{path} 时间锚点与标注 ID 不一致")
+    for identity, context in contexts.items():
+        if not isinstance(context, dict) or not isinstance(
+            context.get("group_id"), str
+        ):
+            raise ValueError(f"{path} 样本 {identity} 缺少有效分组")
+    return contexts
+
+
+def load_past_due(
+    directory: pathlib.Path,
+    identities: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Read elapsed commitments separately from trainable SFT answers."""
+    path = directory / "past_due_review.json"
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.keys() <= identities:
+        raise ValueError(f"{path} 过期待复核数据与标注 ID 不一致")
+    return {
+        key: time_anchors.validate_target({"items": items})["items"]
+        for key, items in data.items()
+    }
+
+
 def merge_exports(
     private_dir: pathlib.Path,
     group_dir: pathlib.Path,
@@ -120,24 +157,54 @@ def merge_exports(
     train_with_sources: list[tuple[pathlib.Path, dict[str, Any]]] = []
     eval_with_sources: list[tuple[pathlib.Path, dict[str, Any]]] = []
     annotations: dict[str, Any] = {}
+    contexts: dict[str, dict[str, Any]] = {}
+    past_due = {}
 
     for source_dir, train_path, eval_path in sources:
-        train_with_sources.extend(
-            (source_dir, row) for row in load_records(train_path)
-        )
-        eval_with_sources.extend(
-            (source_dir, row) for row in load_records(eval_path)
-        )
-        annotation_path = source_dir / "annotations_schedule.json"
-        source_annotations = json.loads(
-            annotation_path.read_text(encoding="utf-8")
-        )
-        if not isinstance(source_annotations, dict):
-            raise ValueError(f"{annotation_path} 顶层必须是对象")
+        train = load_records(train_path)
+        evaluation = load_records(eval_path)
+        train_with_sources.extend((source_dir, row) for row in train)
+        eval_with_sources.extend((source_dir, row) for row in evaluation)
+
+        # The same directory can retain old schedule and teacher annotations.
+        # Only a complete match to the current splits is safe to merge.
+        source_annotations = {}
+        for row in train + evaluation:
+            identity = pathlib.Path(row["images"][0]).stem
+            if identity in source_annotations:
+                raise ValueError(f"标注 ID 重复：{identity}")
+            try:
+                answer = row["messages"][-1]
+                if answer["role"] != "assistant":
+                    raise ValueError("缺少 assistant 标签")
+                source_annotations[identity] = time_anchors.validate_target(
+                    json.loads(answer["content"])
+                )
+            except (IndexError, KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"无效训练答案：{identity}") from error
+        if not any(
+            json.loads(path.read_text(encoding="utf-8")) == source_annotations
+            for path in sorted(source_dir.glob("annotations*.json"))
+        ):
+            raise ValueError(f"{source_dir} 当前训练答案与标注不一致")
         duplicate_ids = set(annotations) & set(source_annotations)
         if duplicate_ids:
             raise ValueError(f"标注 ID 重复：{sorted(duplicate_ids)[:3]}")
         annotations.update(source_annotations)
+        contexts.update(load_time_context(source_dir, set(source_annotations)))
+        past_due.update(load_past_due(source_dir, set(source_annotations)))
+
+    # A merge must not turn two import times of one screenshot into a train/test leak.
+    def groups_in(split: list[tuple[pathlib.Path, dict[str, Any]]]) -> set[str]:
+        identities = (pathlib.Path(row["images"][0]).stem for _, row in split)
+        return {
+            contexts.get(key, {}).get("group_id", key) for key in identities
+        }
+
+    if groups_in(train_with_sources) & groups_in(eval_with_sources):
+        raise ValueError(
+            "同一会话的不同导入时间分散在训练集与验证集，请按会话重新划分"
+        )
 
     def order_key(
         item: tuple[pathlib.Path, dict[str, Any]],
@@ -186,6 +253,8 @@ def merge_exports(
         output_dir / eval_file, [row for _, row in eval_with_sources]
     )
     atomic_json_write(output_dir / "annotations_schedule.json", annotations)
+    atomic_json_write(output_dir / "time_context.json", contexts)
+    atomic_json_write(output_dir / "past_due_review.json", past_due)
     atomic_json_write(
         output_dir / "dataset_info.json",
         {

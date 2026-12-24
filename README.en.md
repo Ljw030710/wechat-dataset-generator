@@ -189,8 +189,8 @@ See the [architecture document (Chinese)](docs/architecture.md) for implementati
 
 ## Scope and Limitations
 
-- **Extraction target:** The first participant, `participants[0]`, is the default sender of the right-side green bubbles. Only future agreements explicitly confirmed or accepted by this person are extracted, relative to the conversation time.
-- **Task coverage:** Single-item generation is the default; pass `--mix "1:0.55,0:0.20,2:0.20,3:0.05"` to mix no-event negative samples (`{"items":[]}`) and 2–3-item schedules. Generation samples multi-year reference dates, supports explicit/relative/weekday dates and `note` fields, injects the screenshot reference date into exported SFT prompts, and writes `stats.json`.
+- **Extraction target** — Interpret relative dates on the day of each message. Export only commitments of the first participant still active at the simulated import time. [Dual-clock examples](docs/usage.md#双时间锚点).
+- **Task coverage** — Use `--mix "1:0.55,0:0.20,2:0.20,3:0.05"` to generate 0–3 commitments per conversation. Delayed import may yield fewer active items. New batches simulate delays by default. Use `--time-mode immediate` for immediate import, or supply `--source` and `--imported-at` with an ISO 8601 offset.
 - **Format versus performance:** Exports use LLaMA-Factory's multimodal ShareGPT format. Training performance and real-world accuracy have not been benchmarked; training must be configured separately in LLaMA-Factory.
 - **Review:** Model-based evidence checks can make mistakes. Existing data reused on resume or through `--source`, and local `schedule` exports, do not automatically undergo a new model audit. Review synthetic conversations and labels, and add negative examples and independent evaluation data as appropriate.
 - **Local data:** `data/`, `output/`, `archive/`, `llamafactory_*/`, and `work/` are ignored by Git and excluded from source releases.

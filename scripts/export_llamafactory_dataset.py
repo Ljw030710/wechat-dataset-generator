@@ -21,11 +21,13 @@ from typing import Any
 
 import annotation_cache
 import dataset_generation
+import time_anchors
 from conversation_identity import build_dataset_stats
 from conversation_identity import image_filename
 from conversation_identity import partition_by_eval_split
 from conversation_identity import prune_stale_images
 from conversation_identity import validate_conversation_ids
+from time_anchors import validate_target as validate_target
 
 LABEL_TEMPERATURE = 0.1
 
@@ -40,12 +42,13 @@ LABEL_SYSTEM_PROMPT = """你是微信截图微调数据标注员。你根据结�
 标注规则：
 1. participants[0] 是截图右侧绿色气泡的发送者；只标注此人明确提出、接受、确认或提醒的未来安排。
 2. 其他人的消息仅用于解析“时间不变”“就那里”等上下文，不能凭白色气泡单独新增事项。
-3. 只保留聊天结束时仍有效、且日期和时间都能确定的安排；取消、过期、被替代或纯闲聊内容不标注。
+3. 先按聊天顺序应用取消和改期，再以 imported_at 判断是否过期。只保留届时仍须执行的安排，剔除已完成、已取消、已过期、被替代和纯闲聊内容。
 4. 相同事件合并；title 是简短具体的事项，不能带日期和时间。
 5. note 只放绿色气泡中的地点、携带物、条件或提醒等补充信息；没有就用空字符串，不得编造。
-6. 相对日期以消息 time 的日期为基准换算成 YYYY-MM-DD；time 使用 HH:MM。
-7. 顶层字段只能是 items。items 每项字段及顺序只能是 title, date, time, note，最多 3 项。
-8. 没有符合条件的日程时输出 {"items":[]}。"""
+6. 相对日期按说出该词的消息日期换算，不用导入日或截图日代替。没有可靠依据时保留未定日期的明确任务。
+7. 顶层字段只能是 items。每项依次为 title, date, time, note，最多 8 项。标题 1 至 60 字，备注最多 120 字。
+8. date 用 YYYY-MM-DD，time 用 HH:MM，未知填 null。日期未知时两者均为 null，未能换算的原文时间留在 note。有日期但没有时刻时按当地自然日判断是否已过期。
+9. 没有符合条件的日程时输出 {"items":[]}。"""
 
 
 def participant_name(participant: str) -> str:
@@ -53,70 +56,20 @@ def participant_name(participant: str) -> str:
     return re.split(r"[（(]", participant, maxsplit=1)[0].strip()
 
 
-def validate_target(value: Any) -> dict[str, Any]:
-    """Validate labels and strip title/note whitespace in place.
-
-    Raises:
-        ValueError: The label schema, dates, or item uniqueness are invalid.
-    """
-    if not isinstance(value, dict) or tuple(value.keys()) != ("items",):
-        raise ValueError("标签顶层字段必须只有 items")
-    items = value["items"]
-    if not isinstance(items, list) or len(items) > 3:
-        raise ValueError("items 必须是数组且最多 3 项")
-    seen: set[tuple[str, str, str]] = set()
-    for index, item in enumerate(items):
-        if not isinstance(item, dict) or tuple(item.keys()) != (
-            "title",
-            "date",
-            "time",
-            "note",
-        ):
-            raise ValueError(
-                f"items[{index}] 字段及顺序必须为 title, date, time, note"
-            )
-        if not isinstance(item["title"], str) or not item["title"].strip():
-            raise ValueError(f"items[{index}].title 必须是非空字符串")
-        if not isinstance(item["note"], str):
-            raise ValueError(f"items[{index}].note 必须是字符串")
-        try:
-            datetime.datetime.strptime(item["date"], "%Y-%m-%d")
-            datetime.datetime.strptime(item["time"], "%H:%M")
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"items[{index}] 日期或时间格式错误") from error
-        key = (item["title"].strip(), item["date"], item["time"])
-        if key in seen:
-            raise ValueError(f"items[{index}] 与前项重复")
-        seen.add(key)
-        item["title"] = item["title"].strip()
-        item["note"] = item["note"].strip()
-    return value
-
-
 def label_from_schedule(conversation: dict[str, Any]) -> dict[str, Any]:
-    """Build local labels for tasks owned by the green-bubble sender."""
-    green_name = participant_name(conversation["participants"][0])
-    return validate_target(
-        {
-            "items": [
-                {
-                    "title": item["task"],
-                    "date": item["date"],
-                    "time": item["time"],
-                    "note": item.get("note", ""),
-                }
-                for item in conversation["schedule"]
-                if item["owner"] == green_name
-            ]
-        }
-    )
+    """Keep green-owned tasks that still apply when the screenshot is imported."""
+    return time_anchors.project(conversation)
 
 
 def annotation_payload(conversation: dict[str, Any]) -> dict[str, Any]:
     """Build teacher input with each message marked as green or white."""
     green_name = participant_name(conversation["participants"][0])
+    context = time_anchors.context_for(conversation)
     return {
-        "conversation_id": conversation["conversation_id"],
+        **context.as_dict(),
+        "captured_at": context.captured_at.isoformat()
+        if context.reliable
+        else None,
         "green_sender": green_name,
         "messages": [
             {
@@ -125,7 +78,9 @@ def annotation_payload(conversation: dict[str, Any]) -> dict[str, Any]:
                 else "white",
                 "speaker": message["speaker"],
                 "text": message["text"],
-                "time": message["time"],
+                "time": message["time"]
+                if context.reliable
+                else message["time"][-5:],
             }
             for message in conversation["messages"]
         ],
@@ -156,7 +111,9 @@ def label_conversation(
             temperature=LABEL_TEMPERATURE,
         )
         try:
-            return validate_target(label)
+            if label is None:
+                raise ValueError("标注结果不能为空")
+            return time_anchors.project(conversation, label)
         except ValueError as error:
             last_error = error
             print(
@@ -213,11 +170,17 @@ def build_sft_record(
     label: dict[str, Any],
     *,
     reference_date: str | None = None,
+    conversation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pair a screenshot reference with its prompt and JSON answer."""
+    """Use the full time context for exports and retain the legacy date API."""
+    prompt = (
+        time_anchors.context_for(conversation).prompt(DEFAULT_USER_PROMPT)
+        if conversation is not None
+        else render_user_prompt(reference_date)
+    )
     return {
         "messages": [
-            {"role": "user", "content": render_user_prompt(reference_date)},
+            {"role": "user", "content": prompt},
             {
                 "role": "assistant",
                 "content": json.dumps(label, ensure_ascii=False, indent=2),
@@ -296,11 +259,21 @@ def export_dataset(
         else None
     )
 
-    for index, conversation in enumerate(conversations, 1):
+    past_due = {}
+    contexts = {}
+    for conversation in conversations:
         conversation_id = conversation["conversation_id"]
         image_source = images / image_filename(conversation_id)
         if not image_source.is_file():
             raise FileNotFoundError(f"缺少对应截图：{image_source}")
+        time_anchors.verify_image(conversation, image_source)
+        contexts[conversation_id] = {
+            **time_anchors.context_for(conversation).as_dict(),
+            "group_id": time_anchors.group_id(conversation),
+        }
+
+    for index, conversation in enumerate(conversations, 1):
+        conversation_id = conversation["conversation_id"]
         if api is not None and teacher_cache is not None:
             fingerprint = annotation_cache.teacher_fingerprint(
                 conversation,
@@ -320,10 +293,14 @@ def export_dataset(
                     time.sleep(delay)
             annotations[conversation_id] = validate_target(label)
         else:
-            annotations[conversation_id] = label_from_schedule(conversation)
-        atomic_json_write(annotations_path, annotations)
+            annotations[conversation_id], elapsed = time_anchors.separate(
+                conversation
+            )
+            if elapsed:
+                past_due[conversation_id] = elapsed
 
-    # Also clear stale labels when exporting an empty source dataset.
+    # Teacher progress is checkpointed per request. Publish only complete labels,
+    # including an empty mapping when clearing a previous export.
     atomic_json_write(annotations_path, annotations)
 
     image_output = output / "images"
@@ -348,18 +325,23 @@ def export_dataset(
                 build_sft_record(
                     f"images/{file_name}",
                     annotations[conversation_id],
-                    reference_date=conversation_reference_date(conversation),
+                    conversation=conversation,
                 ),
             )
         )
 
     train_records, eval_records = partition_by_eval_split(
-        records, eval_ratio, seed=seed
+        records,
+        eval_ratio,
+        seed=seed,
+        groups={key: value["group_id"] for key, value in contexts.items()},
     )
     train_file = f"{dataset_name}_train.json"
     eval_file = f"{dataset_name}_eval.json"
     atomic_json_write(output / train_file, train_records)
     atomic_json_write(output / eval_file, eval_records)
+    atomic_json_write(output / "time_context.json", contexts)
+    atomic_json_write(output / "past_due_review.json", past_due)
     atomic_json_write(
         output / "dataset_info.json",
         {

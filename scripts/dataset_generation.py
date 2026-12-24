@@ -34,6 +34,7 @@ from typing import Literal
 from dotenv import dotenv_values
 
 import date_expressions
+import time_anchors
 from conversation_identity import image_filename
 from conversation_identity import validate_conversation_ids
 from schedule_evidence import SCHEDULE_GROUNDING_RULES
@@ -273,7 +274,11 @@ def validate_conversation(value: Any, chat_type: ChatType) -> dict[str, Any]:
         else GROUP_TOP_LEVEL_KEYS
     )
     missing = [key for key in top_level_keys if key not in value]
-    extra = [key for key in value if key not in top_level_keys]
+    extra = [
+        key
+        for key in value
+        if key not in top_level_keys and key not in time_anchors.FIELDS
+    ]
     if missing or extra:
         raise ValueError(f"顶层字段不固定；缺少={missing}，多出={extra}")
     if not _nonempty_string(value["conversation_id"]) or not _nonempty_string(
@@ -357,19 +362,28 @@ def validate_conversation(value: Any, chat_type: ChatType) -> dict[str, Any]:
             raise ValueError(
                 f"schedule[{index}] 字段及顺序必须为 {SCHEDULE_KEYS} 或 {SCHEDULE_KEYS_WITH_NOTE}"
             )
-        if not all(_nonempty_string(item[key]) for key in SCHEDULE_KEYS):
-            raise ValueError(f"schedule[{index}] 的字段不能为空")
-        if "note" in item and not isinstance(item["note"], str):
-            raise ValueError(f"schedule[{index}].note 必须是字符串")
+        if not all(_nonempty_string(item[key]) for key in ("owner", "task")):
+            raise ValueError(f"schedule[{index}] 的负责人和任务不能为空")
         if item["owner"] not in participant_names:
             raise ValueError(f"schedule[{index}].owner 不在 participants 中")
         try:
-            datetime.datetime.strptime(item["date"], "%Y-%m-%d")
-            datetime.datetime.strptime(item["time"], "%H:%M")
+            time_anchors.validate_target(
+                {
+                    "items": [
+                        {
+                            "title": item["task"],
+                            "date": item["date"],
+                            "time": item["time"],
+                            "note": item.get("note"),
+                        }
+                    ]
+                }
+            )
         except ValueError as error:
-            raise ValueError(
-                f"schedule[{index}] 日期或时间格式错误：date={item['date']!r}, time={item['time']!r}"
-            ) from error
+            raise ValueError(f"schedule[{index}] {error}") from error
+
+    if time_anchors.has_anchors(value):
+        time_anchors.project(value)
 
     return value
 
@@ -449,7 +463,7 @@ NEGATIVE_SCENARIO_TYPES: tuple[tuple[str, str], ...] = (
     ),
     (
         "时间没说定",
-        "聊到未来可能要做的事，但直到聊天结束都没定下具体日期或具体钟点（如“改天再看”“有空再约”）。",
+        "聊到未来可能要做的事，但没有形成明确承诺（如“改天再看”“有空再约”）。本人已承诺但未约时间的任务不能当作无待办负例。",
     ),
 )
 
@@ -1958,6 +1972,8 @@ def generate_dataset(
     client: ChatCompletionClient | None = None,
     sequence_offset: int = 0,
     mix: str | None = None,
+    time_mode: str = "mixed",
+    seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Generate or resume a dataset, saving each accepted conversation.
 
@@ -1965,6 +1981,8 @@ def generate_dataset(
         chat_type: Conversation schema to generate and validate.
         count: Target total size, including rows already present in output.
         output: JSON array to resume from and replace after each accepted row.
+        time_mode: Simulate capture/import delays or use immediate processing.
+        seed: Reproducible import delay seed.
         generator: Prompt-chain callback receiving a client, direction, and
             one-based sequence number (plus optional schedule_count).
         direction: Optional creative constraints for the prompt chain.
@@ -2177,6 +2195,8 @@ def generate_dataset(
                             raise ValueError(
                                 f"结尾与已有数据重复：{final_text}"
                             )
+                if "participants" in result and messages:
+                    result = time_anchors.stamp(result, time_mode, seed=seed)
                 results.append(result)
                 # Save each accepted row so API failures can be resumed.
                 temp_output = output.with_suffix(output.suffix + ".tmp")
@@ -2245,6 +2265,15 @@ def dataset_cli(
         "--mix",
         help="按日程数分配比例，例如 1:0.55,0:0.20,2:0.20,3:0.05；默认仅生成 1 项日程",
     )
+    parser.add_argument(
+        "--time-mode",
+        choices=("mixed", "immediate"),
+        default="mixed",
+        help="混合模拟导入延迟（默认）或在最后一条消息时立即导入",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="模拟导入延迟的种子"
+    )
     args = parser.parse_args(argv)
     try:
         if args.list_models:
@@ -2268,6 +2297,8 @@ def dataset_cli(
             client=client,
             sequence_offset=args.sequence_offset,
             mix=args.mix,
+            time_mode=args.time_mode,
+            seed=args.seed,
         )
     except (OSError, ValueError, RuntimeError) as error:
         print(f"错误：{error}", file=sys.stderr)

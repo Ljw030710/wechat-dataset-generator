@@ -19,7 +19,9 @@ from PIL import Image
 from PIL import ImageDraw
 from PIL import ImageFont
 from PIL import ImageOps
+from PIL.PngImagePlugin import PngInfo
 
+import time_anchors
 from conversation_identity import image_filename
 from conversation_identity import validate_conversation_ids
 
@@ -275,16 +277,15 @@ def show_time_chip(
     )
 
 
-def format_time(value: str, *, date: bool = True) -> str:
+def format_time(value: str, *, date: bool = True, year: bool = False) -> str:
     """Format a timestamp for display, preserving unrecognized input."""
     parsed = parse_message_time(value)
     if not parsed:
         return value
-    return (
-        f"{parsed.month}月{parsed.day}日 {parsed:%H:%M}"
-        if date
-        else parsed.strftime("%H:%M")
-    )
+    if not date:
+        return parsed.strftime("%H:%M")
+    prefix = f"{parsed.year}年" if year else ""
+    return f"{prefix}{parsed.month}月{parsed.day}日 {parsed:%H:%M}"
 
 
 def text_width(
@@ -648,11 +649,15 @@ def build_avatar_slots(
 
     result: dict[str, int] = {}
     used: set[int] = set()
-    conversation_id = conversation["conversation_id"]
+    # When the same screenshot is imported twice only the training prompt
+    # changes. Do not encode the import variant's ID in the avatars.
+    seed = (
+        "|".join(names)
+        if time_anchors.has_anchors(conversation)
+        else conversation["conversation_id"]
+    )
     for name in names:
-        digest = hashlib.sha256(
-            f"{conversation_id}|{name}".encode("utf-8")
-        ).digest()
+        digest = hashlib.sha256(f"{seed}|{name}".encode("utf-8")).digest()
         slot = int.from_bytes(digest[:2], "big") % capacity
         # Probe the next cell on collisions so rerenders keep distinct avatars.
         while slot in used:
@@ -666,7 +671,7 @@ def draw_status_bar(
     draw: ImageDraw.ImageDraw,
     width: int,
     fonts: Fonts,
-    latest_time: str,
+    captured_at: str,
 ) -> None:
     """Draw the clock, signal, Wi-Fi, and battery at the reference scale."""
     ink = (22, 22, 22)
@@ -676,7 +681,7 @@ def draw_status_bar(
 
     draw.text(
         (to_pixels(95), to_pixels(36)),
-        format_time(latest_time, date=False),
+        format_time(captured_at, date=False),
         font=fonts.status,
         fill=ink,
     )
@@ -745,7 +750,7 @@ def draw_header(
     scale: float,
     fonts: Fonts,
     title: str,
-    latest_time: str,
+    captured_at: str,
 ) -> None:
     """Draw the navigation header and status bar onto the supplied canvas."""
 
@@ -753,7 +758,7 @@ def draw_header(
         return round(value * scale)
 
     draw.rectangle((0, 0, width, to_pixels(210)), fill=(237, 237, 237))
-    draw_status_bar(draw, width, fonts, latest_time)
+    draw_status_bar(draw, width, fonts, captured_at)
     y = to_pixels(151)
     draw.line(
         (
@@ -888,7 +893,7 @@ def build_layouts(
         draw: Drawing context used to measure text.
         fonts: Loaded fonts at the output scale.
         width: Output image width in pixels.
-        scale: Ratio of output width to the 900-pixel reference layout.
+        scale: Body scale relative to the 900-pixel reference layout.
         dense: Whether to use compact spacing for long conversations.
 
     Returns:
@@ -899,10 +904,11 @@ def build_layouts(
     def to_pixels(value: float) -> int:
         return round(value * scale)
 
-    header_height = to_pixels(210)
+    # Only the chat body can shrink to fit extra date separators.
+    header_height = round(210 * width / 900)
     y = header_height + to_pixels(12 if dense else 31)
     max_text_width = min(
-        to_pixels(600 if dense else 540),
+        round((600 if dense else 540) * width / 900),
         width - to_pixels(270 if dense else 330),
     )
     # WeChat lays messages out on a font baseline.  Using a mixed-glyph ink
@@ -984,20 +990,54 @@ def render_conversation(
     """
     if width < 600:
         raise ValueError("图片宽度不能小于 600 像素")
-    scale = width / 900
+    messages = conversation["messages"]
+    captured_at = messages[-1]["time"]
+    reliable = True
+    metadata = PngInfo()
+    # Generic legacy rendering also accepts clock-only or free-form timestamps.
+    # Only sign a training screenshot when the same clock logic can be replayed.
+    if time_anchors.has_anchors(conversation) or all(
+        re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", m["time"])
+        for m in messages
+    ):
+        context = time_anchors.context_for(conversation)
+        captured_at = context.captured_at.strftime("%Y-%m-%d %H:%M")
+        reliable = context.reliable
+        metadata.add_text(
+            time_anchors.RENDER_KEY,
+            time_anchors.render_id(conversation)
+            if matches_self(self_name, conversation["participants"][0])
+            else "different-speaker",
+        )
+    # Delayed imports of an existing photo must never change the visible date.
+    first = parse_message_time(messages[0]["time"])
+    capture = parse_message_time(captured_at)
+    show_year = bool(first and capture and first.year != capture.year)
+    screen_scale = width / 900
+    scale = screen_scale
 
     def to_pixels(value: float) -> int:
         return round(value * scale)
 
-    dense = len(conversation["messages"]) >= 10
-    fonts = load_fonts(font_path, scale, dense)
+    dense = len(messages) >= 10
+    screen_fonts = load_fonts(font_path, screen_scale, dense)
+    fonts = screen_fonts
     probe = Image.new("RGB", (width, 10), background)
     probe_draw = ImageDraw.Draw(probe)
-    layouts, content_bottom = build_layouts(
-        conversation, self_name, probe_draw, fonts, width, scale, dense
-    )
     footer_height = to_pixels(221)
-    required_height = content_bottom + footer_height + to_pixels(12)
+    # A long cross-day conversation may have a timestamp for every message.
+    # Reflow rather than hiding dates or cropping a final cancellation.
+    for body_ratio in (1.0, 0.92, 0.82, 0.72):
+        if body_ratio != 1.0:
+            dense = True
+            scale = screen_scale * body_ratio
+            fonts = load_fonts(font_path, scale, dense)
+        layouts, content_bottom = build_layouts(
+            conversation, self_name, probe_draw, fonts, width, scale, dense
+        )
+        required_height = content_bottom + footer_height + to_pixels(12)
+        if fixed_height is None or required_height <= fixed_height:
+            break
     if fixed_height is not None:
         if fixed_height < required_height:
             raise ValueError(
@@ -1018,14 +1058,16 @@ def render_conversation(
         with Image.open(avatar_sheet) as source:
             avatar_sheet_image = source.convert("RGB")
         avatar_slots = build_avatar_slots(conversation)
-    draw.rectangle((0, to_pixels(210), width, footer_top), fill=background)
+    draw.rectangle(
+        (0, round(210 * screen_scale), width, footer_top), fill=background
+    )
     draw_header(
         draw,
         width,
-        scale,
-        fonts,
+        screen_scale,
+        screen_fonts,
         other_title(conversation, self_name),
-        conversation["messages"][-1]["time"],
+        captured_at,
     )
 
     margin = to_pixels(29)
@@ -1037,7 +1079,7 @@ def render_conversation(
     for kind, payload in layouts:
         if kind == "time":
             raw_time, y = payload
-            label = format_time(raw_time)
+            label = format_time(raw_time, date=reliable, year=show_year)
             draw_centered(
                 draw,
                 (width / 2, y + to_pixels(19)),
@@ -1134,7 +1176,7 @@ def render_conversation(
 
     draw_footer(image, width, footer_top)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG", optimize=True)
+    image.save(output_path, format="PNG", optimize=True, pnginfo=metadata)
 
 
 def generate_batch(

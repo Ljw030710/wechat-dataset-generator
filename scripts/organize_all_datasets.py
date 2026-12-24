@@ -22,6 +22,7 @@ import dataset_generation
 import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
 import merge_llamafactory_datasets as merge_datasets
+import time_anchors
 import wechat_screenshot
 from conversation_identity import build_dataset_stats
 from conversation_identity import partition_by_eval_split
@@ -102,6 +103,9 @@ def record_id(record: dict[str, Any], source: pathlib.Path) -> str:
 
 def load_existing_llamafactory(
     directories: Iterable[pathlib.Path],
+    *,
+    contexts: dict[str, dict[str, Any]] | None = None,
+    past_due: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[
     dict[str, dict[str, Any]],
     dict[str, dict[str, Any]],
@@ -131,6 +135,16 @@ def load_existing_llamafactory(
         source_annotations = load_json(annotation_paths[0])
         if not isinstance(source_annotations, dict):
             raise ValueError(f"{annotation_paths[0]} 顶层必须是对象")
+        if past_due is not None:
+            past_due.update(
+                merge_datasets.load_past_due(directory, set(source_annotations))
+            )
+        if contexts is not None:
+            for identity, context in merge_datasets.load_time_context(
+                directory, set(source_annotations)
+            ).items():
+                if contexts.setdefault(identity, context) != context:
+                    raise ValueError(f"已有时间锚点冲突：{identity}")
         for identity, label in source_annotations.items():
             private_export.validate_target(label)
             previous = annotations.get(identity)
@@ -215,6 +229,11 @@ def prepare_images(
         source = existing_images.get(identity) or output_images.get(identity)
         if source is None:
             continue
+        # A cached image may belong to an earlier capture or different messages.
+        try:
+            time_anchors.verify_image(row, source)
+        except (OSError, ValueError):
+            continue
         link_or_copy(source, destination / f"{identity}.png")
         reused += 1
 
@@ -256,8 +275,11 @@ def build_dataset(
     *,
     seed: int,
     eval_ratio: float,
+    existing_contexts: dict[str, dict[str, Any]] | None = None,
+    existing_past_due: dict[str, list[dict[str, Any]]] | None = None,
+    original_splits: dict[str, str] | None = None,
 ) -> tuple[int, int, int]:
-    """Write shuffled splits, preferring existing labels to schedule labels.
+    """Write grouped splits, rebuilding labels for explicitly timed sources.
 
     Records found only in existing exports are retained. The sorted IDs and
     local random seed make the split reproducible for identical inputs.
@@ -273,30 +295,38 @@ def build_dataset(
     annotations: dict[str, dict[str, Any]] = {}
     records_by_id: dict[str, dict[str, Any]] = {}
 
-    for row in private_rows:
-        identity = row["conversation_id"]
-        label = existing_annotations.get(
-            identity
-        ) or private_export.label_from_schedule(row)
-        private_export.validate_target(label)
-        annotations[identity] = label
-        records_by_id[identity] = private_export.build_sft_record(
-            f"images/{identity}.png",
-            label,
-            reference_date=private_export.conversation_reference_date(row),
-        )
-    for row in group_rows:
-        identity = row["conversation_id"]
-        label = existing_annotations.get(
-            identity
-        ) or group_export.label_from_schedule(row)
-        group_export.validate_target(label)
-        annotations[identity] = label
-        records_by_id[identity] = group_export.build_sft_record(
-            f"images/{identity}.png",
-            label,
-            reference_date=group_export.conversation_reference_date(row),
-        )
+    contexts = dict(existing_contexts or {})
+    past_due = dict(existing_past_due or {})
+    for rows, exporter in (
+        (private_rows, private_export),
+        (group_rows, group_export),
+    ):
+        for row in rows:
+            identity = row["conversation_id"]
+            image = output_dir / "images" / f"{identity}.png"
+            if image.is_file():
+                time_anchors.verify_image(row, image)
+            context = time_anchors.context_for(row).as_dict()
+            # Reusing an old empty label after the import time moves back can
+            # silently discard an active task. Explicit anchors make the raw
+            # schedule authoritative. Keep legacy manual annotations otherwise.
+            previous = existing_annotations.get(identity)
+            if time_anchors.has_anchors(row) or identity in contexts:
+                previous = None
+            label, elapsed = time_anchors.separate(row, previous)
+            past_due.pop(identity, None)
+            if elapsed:
+                past_due[identity] = elapsed
+            contexts[identity] = {
+                **context,
+                "group_id": time_anchors.group_id(row),
+            }
+            annotations[identity] = label
+            records_by_id[identity] = exporter.build_sft_record(
+                f"images/{identity}.png",
+                label,
+                conversation=row,
+            )
 
     raw_ids = set(records_by_id)
     for identity in sorted(set(existing_records) - raw_ids):
@@ -306,11 +336,30 @@ def build_dataset(
         annotations[identity] = label
 
     identities = sorted(records_by_id)
-    train_ids, eval_ids = partition_by_eval_split(
-        [(identity, identity) for identity in identities],
-        eval_ratio,
-        seed=seed,
-    )
+    groups = {
+        key: contexts[key]["group_id"] if key in contexts else key
+        for key in identities
+    }
+    if original_splits is not None:
+        if set(original_splits) != set(identities) or not set(
+            original_splits.values()
+        ) <= {"train", "eval"}:
+            raise ValueError("指定的原训练与验证分区没有完整覆盖会话")
+        train_ids = [
+            key for key in identities if original_splits[key] == "train"
+        ]
+        eval_ids = [key for key in identities if original_splits[key] == "eval"]
+        if {groups[key] for key in train_ids} & {
+            groups[key] for key in eval_ids
+        }:
+            raise ValueError("同一对话不能跨越训练和验证分区")
+    else:
+        train_ids, eval_ids = partition_by_eval_split(
+            [(identity, identity) for identity in identities],
+            eval_ratio,
+            seed=seed,
+            groups=groups,
+        )
 
     train_file = f"{DATASET_NAME}_train.json"
     eval_file = f"{DATASET_NAME}_eval.json"
@@ -322,6 +371,10 @@ def build_dataset(
     )
     merge_datasets.atomic_json_write(
         output_dir / "annotations.json", annotations
+    )
+    merge_datasets.atomic_json_write(output_dir / "time_context.json", contexts)
+    merge_datasets.atomic_json_write(
+        output_dir / "past_due_review.json", past_due
     )
     merge_datasets.atomic_json_write(
         output_dir / "dataset_info.json",
@@ -346,12 +399,17 @@ def build_dataset(
 
 
 def _is_valid_user_prompt(content: Any) -> bool:
-    """Accept legacy prompts and prompts prefixed with a YYYY-MM-DD date."""
+    """Accept both dual-anchor prompts and the two legacy formats."""
     if not isinstance(content, str):
         return False
     if content in (
         private_export.DEFAULT_USER_PROMPT,
         group_export.DEFAULT_USER_PROMPT,
+    ):
+        return True
+    if any(
+        time_anchors.valid_prompt(content, exporter.DEFAULT_USER_PROMPT)
+        for exporter in (private_export, group_export)
     ):
         return True
     match = re.match(
@@ -449,8 +507,14 @@ def main() -> int:
             pathlib.Path("llamafactory_merged"),
             pathlib.Path("llamafactory_private_100"),
         ]
+        existing_contexts: dict[str, dict[str, Any]] = {}
+        existing_past_due: dict[str, list[dict[str, Any]]] = {}
         existing_annotations, existing_records, existing_images = (
-            load_existing_llamafactory(llama_sources)
+            load_existing_llamafactory(
+                llama_sources,
+                contexts=existing_contexts,
+                past_due=existing_past_due,
+            )
         )
         output_dir = args.output
         output_dir.mkdir(parents=True)
@@ -477,6 +541,8 @@ def main() -> int:
             output_dir,
             seed=args.seed,
             eval_ratio=args.eval_ratio,
+            existing_contexts=existing_contexts,
+            existing_past_due=existing_past_due,
         )
         validate_output(output_dir, total)
         merge_datasets.atomic_json_write(

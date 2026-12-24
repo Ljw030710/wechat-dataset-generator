@@ -13,6 +13,7 @@ import export_group_llamafactory_dataset as group_export
 import export_llamafactory_dataset as private_export
 import generate_group_dataset
 import generate_private_dataset
+import time_anchors
 import wechat_screenshot
 
 
@@ -59,6 +60,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--delay", type=float, default=0.2)
+    parser.add_argument(
+        "--time-mode",
+        choices=("source", "mixed", "immediate"),
+        help="已有会话默认为 source（保留时间），新生成默认为 mixed（模拟导入延迟），immediate 为即时导入",
+    )
+    parser.add_argument(
+        "--imported-at",
+        help="覆盖已有会话的模拟导入时刻，如 2026-09-21T16:00:00+08:00",
+    )
+    parser.add_argument(
+        "--captured-at", help="覆盖已有会话的拍摄时刻，必须带时区"
+    )
     return parser
 
 
@@ -70,6 +83,17 @@ def main(argv: list[str] | None = None) -> int:
         args.direction is not None or args.mix is not None
     ):
         parser.error("--source 使用已有数据，不能同时指定 --direction 或 --mix")
+    if args.source is None and (
+        args.imported_at or args.captured_at or args.time_mode == "source"
+    ):
+        parser.error(
+            "--imported-at、--captured-at 或 source 时间模式需要 --source"
+        )
+    if (args.imported_at or args.captured_at) and args.time_mode not in (
+        None,
+        "source",
+    ):
+        parser.error("显式时间不能与 mixed 或 immediate 同用")
     output = args.output or pathlib.Path("output/pipeline") / args.chat_type
     source = output / "conversations.json"
     images = output / "images"
@@ -115,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.source is None:
             generate_kwargs: dict[str, object] = {
                 "generator": generator,
+                "time_mode": args.time_mode or "mixed",
+                "seed": args.seed,
                 "direction": args.direction,
                 "delay": args.delay,
                 "client": client,
@@ -134,7 +160,28 @@ def main(argv: list[str] | None = None) -> int:
                 else group_export.load_group_conversations
             )
             rows = loader(args.source)
-            private_export.atomic_json_write(source, rows)
+            rows = [
+                time_anchors.stamp(
+                    row,
+                    args.time_mode or "source",
+                    seed=args.seed,
+                    captured_at=args.captured_at,
+                    imported_at=args.imported_at,
+                )
+                if (
+                    time_anchors.has_anchors(row)
+                    or args.time_mode
+                    or args.imported_at
+                    or args.captured_at
+                )
+                else row
+                for row in rows
+            ]
+            if args.source.resolve() == source.resolve():
+                if rows != loader(args.source):
+                    raise ValueError("输出会改写输入会话，请用 -o 指定新目录")
+            else:
+                private_export.atomic_json_write(source, rows)
 
         stage = "截图渲染"
         print("[2/3] 截图渲染", flush=True)
