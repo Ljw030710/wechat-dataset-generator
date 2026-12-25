@@ -177,6 +177,8 @@ The [usage guide (Chinese)](docs/usage.md#一条命令完成全流程) also cove
 
 Run `uv run python scripts/semantic_pack.py --out output/semantic_demo` to generate 192 training and 48 held-out synthetic screenshots offline. Cases include cancellations, rescheduling, other people's commitments and up to three items. Each input has one JSON target. Alternate titles and evidence stay in a separate evaluation file. [Evaluation guide in Chinese](docs/usage.md#语义评测).
 
+[Generate grouped examples](docs/usage.md#成组验证确认取消和改期) to test whether the remaining appointment survives when the other one is cancelled or rescheduled.
+
 ## Architecture and Documentation
 
 Generation uses **Prompt Chaining**: scene brief → message beats → draft → editorial review,

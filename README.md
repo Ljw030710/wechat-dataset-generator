@@ -169,6 +169,8 @@ uv run python scripts/run_pipeline.py private \
 
 运行 `uv run python scripts/semantic_pack.py --out output/semantic_demo`，可离线生成 192 张补充训练图和 48 张独立验证图，覆盖取消、改期、他人负责和最多三件事。每个输入只对应一份标准 JSON。等义标题和原文证据单独存放。详见[语义评测与可选的 Flash 复核](docs/usage.md#语义评测)。
 
+也可以[生成只改变最后决定的对照组](docs/usage.md#成组验证确认取消和改期)，检查取消其一时是否保留另一项。
+
 ## 技术设计与文档
 
 生成采用 **Prompt Chaining**：场景蓝图 → 消息节拍 → 对话成稿 → 对照审校，
