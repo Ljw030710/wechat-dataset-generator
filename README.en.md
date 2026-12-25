@@ -173,6 +173,10 @@ The endpoint must support Chat Completions and JSON object output. See the [conf
 For all options, run `uv run python scripts/run_pipeline.py --help`; argument descriptions and runtime messages are currently in Chinese.
 The [usage guide (Chinese)](docs/usage.md#一条命令完成全流程) also covers individual steps and resuming generation.
 
+## Multi-item evaluation
+
+Run `uv run python scripts/semantic_pack.py --out output/semantic_demo` to generate 192 training and 48 held-out synthetic screenshots offline. Cases include cancellations, rescheduling, other people's commitments and up to three items. Each input has one JSON target. Alternate titles and evidence stay in a separate evaluation file. [Evaluation guide in Chinese](docs/usage.md#语义评测).
+
 ## Architecture and Documentation
 
 Generation uses **Prompt Chaining**: scene brief → message beats → draft → editorial review,

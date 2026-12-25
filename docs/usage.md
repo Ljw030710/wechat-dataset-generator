@@ -420,3 +420,59 @@ uv run python scripts/merge_llamafactory_datasets.py --private output/time_check
 - `--source` 默认保留已有时刻。无元数据的旧会话按即时导入兼容，仍导出时间信息。可给历史输入指定 `--time-mode mixed`，已有显式时间保持不变。用 `--imported-at 2026-09-21T16:00:00+08:00` 覆盖导入时间，另可给出 `--captured-at`。复现实验请使用新输出目录。
 - SFT 的 user 消息带图和时间信息，assistant 只返回 `items`。`time_context.json` 保存来源与分组。带新时间的源会话必须与重新渲染的图片对应，换图或改拍摄时间后要重渲染。改导入时间可复用原图。
 - 已有合并集如要保持旧分区，可用 `scripts/rebuild_time_dataset.py --review <待复核.jsonl> -o <新目录>`。要求每行有 `id`，原始 `data/private_dataset.json` 和 `data/group_dataset.json` 包含所有未隔离的会话。额外的 `clock_pairs_train.jsonl`、`clock_pairs_eval.jsonl` 每相邻两行引用同一张图，先于和晚于约定导入，各自只在原分区使用。它们没有登记进默认训练集。
+
+## 语义评测
+
+### 生成专用补充集
+
+在仓库根目录运行以下命令。输出路径必须是新目录，原训练集和验证集均保持不变。
+
+```bash
+uv run python scripts/semantic_pack.py --out output/semantic_demo
+```
+
+如已有双时间数据，可在上面的命令中追加 `--legacy output/bubbletodo_dual_time_v1`，同时为已有主验证集和早晚对照生成 `legacy_eval.jsonl`。旧数据不猜测取消原因，没有核实的等义标题时保留空列表。
+
+| 文件 | 用途 |
+|---|---|
+| `wechat_schedule_combined_train.json` | 192 张补充训练图，每个输入只有一份待办 JSON |
+| `wechat_schedule_combined_eval.json` | 48 张验证图，题材物品和部分措辞与新增训练集分开 |
+| `semantic_eval.jsonl` | 按导出次序编号的评测信息，含可见消息、本人角色、时间、等义标题、关键事实、引用和被取消或被替代的事项 |
+| `legacy_eval.jsonl` | 可选，按原导出次序生成 main 和 pair 标识 |
+
+八类私聊各有 24 张训练图、6 张验证图。包括单件、双件、三件、全部取消、取消其一、改期其一、仅对方执行和双方分工。每张图都使用受控模板，时间集中于次日。适合做专项诊断，不能据此推算真实微信准确率。用同一聊天的多种导入时间做对照时，所有版本留在同一个分区。
+
+评测信息不注册到 `dataset_info.json`，模型的输入只有截图和原有时间指令。只有在明确引用的原文里才能增加执行细节。新样本中的等义动词通过成对词表生成，未枚举的正确表述可以由复核确认。
+
+### 离线硬性检查
+
+预测文件每行是一条 JSON，最少含 `id` 和 `text`。编号取自评测文件，`text` 保留原始模型输出字符串。可附加 `gold` 做错位检查。必须提供所选评测文件的全部编号。脚本按编号对齐，拒绝重复、遗漏或多余的记录。
+
+```bash
+uv run python scripts/semantic_score.py output/semantic_demo/semantic_eval.jsonl \
+  output/predictions.jsonl --out output/scores.json
+```
+
+- 输出结构错误单独报告。错误 JSON 不能算作正确空数组。
+- 日期按消息当天换算相对日期，导入时间决定事项是否仍有效。明确的日期和时刻精确到分钟。
+- `slot_matches` 只计时间对齐数量。整组时刻正确也可能把动作和时间配反。`known_matches` 要求同一项同时满足标题、备注和日期时间，允许已收录的等义标题、条目重排，禁止一个预测重复配对。
+- `blocked_title_hits` 只反映文字相同的被排除事项，无法覆盖所有改写。结合 `cancelled` 和 `other` 分组的误建数判断。早晚测试单列有无切换和时刻条件。
+- 选模型时分别比较有效事项的完整性、遗漏、取消和过期误建，保留始终输出空数组的对照。JSON 逐字分数仅用于回查。
+
+### 可选的 DeepSeek Flash 复核
+
+此步骤需要联网，涉及对外发送合成数据及模型费用。先检查输入只含可分享的合成文本。以下示例只选三条，裁判接收文本、角色、时间、核心事实、参考答案和候选输出。模型名称、图片、场景设定和本地路径不进入请求正文。
+
+```bash
+printf '%s\n' '["challenge-000","challenge-001","challenge-002"]' > output/ids.json
+uv run python scripts/semantic_review.py prepare output/semantic_demo/semantic_eval.jsonl \
+  --predictions output/predictions.jsonl --tag run1 --ids output/ids.json --out output/jobs.jsonl
+uv run python scripts/flash_judge.py output/jobs.jsonl --ledger output/ledger.jsonl --budget 3
+uv run python scripts/semantic_review.py join output/semantic_demo/semantic_eval.jsonl \
+  --predictions output/predictions.jsonl --tag run1 --ids output/ids.json \
+  --ledger output/ledger.jsonl --out output/reviewed.jsonl
+```
+
+调用时从终端隐藏输入密钥。使用 [DeepSeek Flash 官方接口](https://api-docs.deepseek.com/quick_start/pricing/)，不依赖造数服务设置。每条最多请求一次。预算按同一个 ledger 的累计预约数计算，包含失败和中断。恢复时用相同文件与标签，重复编号不重新收费。切换模型输出、题目和裁判指令时保留旧记录，使用新标签。不要上传日志和工作数据。
+
+程序核对裁判返回的枚举、条目对应、本人引文和消息序号。返回的 `verified` 仅表示通过这些程序检查。即使原文引用正确，模型仍可能误读候选标题。`needs_review` 表示需要检查证据和候选事实。未知改写保留待确认状态，时刻、数量、取消或身份错误不可由裁判覆盖。离线校准时应单列正确同义、相似但动作错误、对象替换、改期、整项取消和只取消其一，记录误放与误拒。
